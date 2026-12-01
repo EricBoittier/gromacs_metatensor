@@ -3792,7 +3792,8 @@ Machine learning potentials with metatomic
 
 `metatomic <https://docs.metatensor.org/metatomic/>`__ models, most of them
 machine learning potentials, can compute the energy, forces and virial of the
-atoms in :mdp:`metatomic-input-group`. :ref:`gmx grompp` removes the
+atoms in :mdp:`metatomic-input-group`, from its ``energy`` output per system,
+or per atom, summed, for models without it. :ref:`gmx grompp` removes the
 classical interactions among these atoms from the topology, as for
 :mdp:`nnpot-input-group`; their interactions with the other atoms stay
 classical. Systems periodic in three or two dimensions and nonperiodic systems

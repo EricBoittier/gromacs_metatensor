@@ -428,7 +428,9 @@ TEST_F(MetatomicForceProviderTest, WarnsThatAModelWithoutStrainGradientAddsNoVir
 {
     EXPECT_THAT(setupWarnings(), Not(HasSubstr("adds zero to the virial")));
     options_.params_.modelOptions = R"(without_strain="")";
-    EXPECT_THAT(setupWarnings(), HasSubstr("strain gradient of 'energy', so it adds zero to the virial"));
+    EXPECT_THAT(
+            setupWarnings(),
+            HasSubstr("strain gradient of the per-system 'energy', so it adds zero to the virial"));
 }
 
 TEST_F(MetatomicForceProviderTest, NeverAsksForAStrainGradientTheModelLacks)
@@ -489,7 +491,57 @@ TEST_F(MetatomicForceProviderTest, NonConservativeModeNeedsTheNonConservativeFor
     options_.params_.nonConservative = true;
     EXPECT_THAT([&] { MetatomicForceProvider provider(options_, logger_, mpiComm_); },
                 ThrowsMessage<InconsistentInputError>(
-                        HasSubstr("does not provide a 'non_conservative_force' output")));
+                        HasSubstr("does not provide a per-atom 'non_conservative_force' output")));
+}
+
+TEST_F(MetatomicForceProviderTest, PicksOutputsByNameAndSampleKind)
+{
+    // the first output of each name has the other sample kind, and no gradients
+    options_.params_.uncertaintyThreshold = "10";
+    options_.params_.checkConsistency     = true;
+    options_.params_.modelOptions         = R"(sample_kinds="both" uncertainty="6")";
+    const int strainRequests              = RecorderModel::strainRequests;
+    evaluate(c_cubicBox, RVec(0.21, 0.24, 0.17), IVec(0, 0, 0));
+    EXPECT_EQ(RecorderModel::strainRequests, strainRequests + 1);
+    EXPECT_REAL_EQ(0, energy_);
+    EXPECT_THAT(evaluationWarnings_, HasSubstr("uncertainty on atomic energies for 1 atoms"));
+}
+
+TEST_F(MetatomicForceProviderTest, SumsTheEnergyPerAtomOfModelsWithoutEnergyPerSystem)
+{
+    options_.params_.checkConsistency = true;
+    options_.params_.modelOptions     = R"(sample_kinds="atom_energy")";
+    const int strainRequests          = RecorderModel::strainRequests;
+    evaluate(c_cubicBox, RVec(0.21, 0.24, 0.17), IVec(0, 0, 0));
+    EXPECT_EQ(RecorderModel::strainRequests, strainRequests + 1);
+    EXPECT_REAL_EQ(2 * RecorderModel::c_atomEnergy, energy_);
+    // the force on an atom is minus the sum of the gradients of all atom energies
+    for (size_t atom = 0; atom < 2; ++atom)
+    {
+        for (size_t d = 0; d < 3; ++d)
+        {
+            const double force = -RecorderModel::atomEnergyGradient(0, atom, d)
+                                 - RecorderModel::atomEnergyGradient(1, atom, d);
+            EXPECT_NEAR(force, forces_[atom][d], c_tolerance * std::abs(force))
+                    << "atom " << atom << ", dimension " << d;
+        }
+    }
+}
+
+TEST_F(MetatomicForceProviderTest, RejectsOutputsOfAnotherSampleKind)
+{
+    // an energy per atom without gradients, as TorchScript models declare it, gives no forces
+    options_.params_.modelOptions = R"(sample_kinds="other" non_conservative="")";
+    EXPECT_THAT([&] { MetatomicForceProvider provider(options_, logger_, mpiComm_); },
+                ThrowsMessage<InconsistentInputError>(
+                        HasSubstr("The model's per-atom 'energy' output does not declare "
+                                  "gradients with respect to positions")));
+
+    // non-conservative mode needs no gradients, but the force per atom
+    options_.params_.nonConservative = true;
+    EXPECT_THAT([&] { MetatomicForceProvider provider(options_, logger_, mpiComm_); },
+                ThrowsMessage<InconsistentInputError>(
+                        HasSubstr("does not provide a per-atom 'non_conservative_force' output")));
 }
 
 TEST_F(MetatomicForceProviderTest, WarnsAboutAtomsAboveTheUncertaintyThreshold)

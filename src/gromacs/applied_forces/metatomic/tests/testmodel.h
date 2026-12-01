@@ -44,6 +44,7 @@
 #define GMX_METATOMIC_TESTMODEL_H
 
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <metatomic.hpp>
 #include <optional>
@@ -62,19 +63,34 @@ namespace gmx::test
  * out the strain gradient, and counts the evaluations that ask it for the strain gradient.
  * It can also declare the non-conservative force and stress, with the values of
  * ncForce() and ncStress(), and a per-atom energy uncertainty of (atom + 1) times a
- * given value.
+ * given value. SampleKinds sets the sample kinds it declares its outputs with.
  */
 class RecorderModel final : public metatomic::BaseModel
 {
 public:
+    //! The sample kinds the model declares its outputs with
+    enum class SampleKinds
+    {
+        //! the ones GROMACS asks for: the energy and stress per system, the others per atom
+        Usual,
+        //! each output also with the other kind and no gradients, declared first
+        Both,
+        //! each output with the other kind only, and no gradients
+        Other,
+        //! the energy per atom only, with its gradients
+        AtomEnergy,
+    };
+
     RecorderModel(bool                  requestCharges,
                   bool                  declaresStrain,
                   bool                  nonConservative = false,
-                  std::optional<double> uncertainty     = std::nullopt) :
+                  std::optional<double> uncertainty     = std::nullopt,
+                  SampleKinds           sampleKinds     = SampleKinds::Usual) :
         requestCharges_(requestCharges),
         declaresStrain_(declaresStrain),
         nonConservative_(nonConservative),
-        uncertainty_(uncertainty)
+        uncertainty_(uncertainty),
+        sampleKinds_(sampleKinds)
     {
     }
 
@@ -87,6 +103,13 @@ public:
     static double                ncStress(size_t a, size_t b) { return 0.01 * (3 * a + b + 1); }
     static constexpr const char* c_ncForceUnit  = "eV/Angstrom";
     static constexpr const char* c_ncStressUnit = "eV/Angstrom^3";
+    //! Energy of each atom when it is asked per atom, in kJ/mol.
+    static constexpr double c_atomEnergy = 1.5;
+    //! Gradient of the energy of atom \p i with respect to the position of atom \p j along \p d, in kJ/mol/nm.
+    static double atomEnergyGradient(size_t i, size_t j, size_t d)
+    {
+        return 0.1 * (i + 1) * (j + 2) * (d + 1);
+    }
 
     metatomic::ModelCapabilities capabilities() const override
     {
@@ -101,6 +124,35 @@ public:
                                                                   metatomic::Gradients::Strain }
                                                    : std::vector{ metatomic::Gradients::Positions })
                         .build());
+        // TorchScript models declare their energy per atom without gradients
+        const auto other = [](const metatomic::Quantity&        output,
+                              std::vector<metatomic::Gradients> gradients = {})
+        {
+            return metatomic::Quantity::builder()
+                    .name(output.name())
+                    .unit(output.unit())
+                    .sample_kind(output.sample_kind() == metatomic::SampleKind::Atom
+                                         ? metatomic::SampleKind::System
+                                         : metatomic::SampleKind::Atom)
+                    .gradients(std::move(gradients))
+                    .build();
+        };
+        auto others = outputs;
+        std::transform(others.begin(),
+                       others.end(),
+                       others.begin(),
+                       [&](const auto& output) { return other(output); });
+        switch (sampleKinds_)
+        {
+            case SampleKinds::Usual: break;
+            case SampleKinds::Both:
+                outputs.insert(outputs.begin(), others.begin(), others.end());
+                break;
+            case SampleKinds::Other: outputs = others; break;
+            case SampleKinds::AtomEnergy:
+                outputs.front() = other(outputs.front(), outputs.front().gradients());
+                break;
+        }
         return metatomic::ModelCapabilities::builder()
                 .atomic_types({ 18 })
                 .interaction_range(0.0)
@@ -146,7 +198,7 @@ public:
             const auto& name = output.name();
             if (name == "energy")
             {
-                outputs.push_back(energy(systems.at(0).size(), output.gradients()));
+                outputs.push_back(energy(systems.at(0).size(), output.sample_kind(), output.gradients()));
             }
             else if (name == "non_conservative_force")
             {
@@ -204,46 +256,73 @@ private:
         return outputs;
     }
 
-    //! A zero energy, with zero gradients for those in \p gradients.
-    static metatensor::TensorMap energy(size_t nAtoms, const std::vector<metatomic::Gradients>& gradients)
+    /*! \brief A zero energy per system, or c_atomEnergy per atom, with the gradients in \p gradients.
+     *
+     * The positions gradient of the energy per atom is atomEnergyGradient(), the others are zero.
+     */
+    static metatensor::TensorMap energy(size_t                                   nAtoms,
+                                        metatomic::SampleKind                    sampleKind,
+                                        const std::vector<metatomic::Gradients>& gradients)
     {
         const auto has = [&gradients](metatomic::Gradients gradient)
         { return std::find(gradients.begin(), gradients.end(), gradient) != gradients.end(); };
+        const bool           atomEnergy = sampleKind == metatomic::SampleKind::Atom;
+        const size_t         nRows      = atomEnergy ? nAtoms : 1;
+        std::vector<int32_t> samples;
+        std::vector<int32_t> rows;
+        for (size_t row = 0; row < nRows; ++row)
+        {
+            samples.insert(samples.end(), { 0, static_cast<int32_t>(row) });
+            rows.push_back(static_cast<int32_t>(row));
+        }
         auto block = metatensor::TensorBlock(
                 std::make_unique<metatensor::SimpleDataArray<double>>(
-                        std::vector<uintptr_t>{ 1, 1 }, std::vector<double>{ 0.0 }),
-                metatensor::Labels({ "system" }, { { 0 } }),
+                        std::vector<uintptr_t>{ nRows, 1 },
+                        std::vector<double>(nRows, atomEnergy ? c_atomEnergy : 0.0)),
+                atomEnergy ? metatensor::Labels({ "system", "atom" }, samples.data(), nRows)
+                           : metatensor::Labels({ "system" }, { { 0 } }),
                 {},
                 metatensor::Labels({ "energy" }, { { 0 } }));
 
         if (has(metatomic::Gradients::Positions))
         {
             std::vector<int32_t> gradientSamples;
-            for (size_t atom = 0; atom < nAtoms; ++atom)
+            std::vector<double>  gradientValues;
+            for (size_t row = 0; row < nRows; ++row)
             {
-                gradientSamples.insert(gradientSamples.end(), { 0, 0, static_cast<int32_t>(atom) });
+                for (size_t atom = 0; atom < nAtoms; ++atom)
+                {
+                    gradientSamples.insert(gradientSamples.end(),
+                                           { static_cast<int32_t>(row), 0, static_cast<int32_t>(atom) });
+                    for (size_t d = 0; d < 3; ++d)
+                    {
+                        gradientValues.push_back(atomEnergy ? atomEnergyGradient(row, atom, d) : 0.0);
+                    }
+                }
             }
             block.add_gradient(
                     "positions",
-                    metatensor::TensorBlock(
-                            std::make_unique<metatensor::SimpleDataArray<double>>(
-                                    std::vector<uintptr_t>{ nAtoms, 3, 1 }, std::vector<double>(3 * nAtoms)),
-                            metatensor::Labels({ "sample", "system", "atom" }, gradientSamples.data(), nAtoms),
-                            { metatensor::Labels({ "xyz" }, { { 0 }, { 1 }, { 2 } }) },
-                            metatensor::Labels({ "energy" }, { { 0 } })));
+                    metatensor::TensorBlock(std::make_unique<metatensor::SimpleDataArray<double>>(
+                                                    std::vector<uintptr_t>{ nRows * nAtoms, 3, 1 },
+                                                    std::move(gradientValues)),
+                                            metatensor::Labels({ "sample", "system", "atom" },
+                                                               gradientSamples.data(),
+                                                               nRows * nAtoms),
+                                            { metatensor::Labels({ "xyz" }, { { 0 }, { 1 }, { 2 } }) },
+                                            metatensor::Labels({ "energy" }, { { 0 } })));
         }
         if (has(metatomic::Gradients::Strain))
         {
             ++strainRequests;
-            block.add_gradient(
-                    "strain",
-                    metatensor::TensorBlock(
-                            std::make_unique<metatensor::SimpleDataArray<double>>(
-                                    std::vector<uintptr_t>{ 1, 3, 3, 1 }, std::vector<double>(9)),
-                            metatensor::Labels({ "sample" }, { { 0 } }),
-                            { metatensor::Labels({ "xyz_1" }, { { 0 }, { 1 }, { 2 } }),
-                              metatensor::Labels({ "xyz_2" }, { { 0 }, { 1 }, { 2 } }) },
-                            metatensor::Labels({ "energy" }, { { 0 } })));
+            block.add_gradient("strain",
+                               metatensor::TensorBlock(
+                                       std::make_unique<metatensor::SimpleDataArray<double>>(
+                                               std::vector<uintptr_t>{ nRows, 3, 3, 1 },
+                                               std::vector<double>(9 * nRows)),
+                                       metatensor::Labels({ "sample" }, rows.data(), nRows),
+                                       { metatensor::Labels({ "xyz_1" }, { { 0 }, { 1 }, { 2 } }),
+                                         metatensor::Labels({ "xyz_2" }, { { 0 }, { 1 }, { 2 } }) },
+                                       metatensor::Labels({ "energy" }, { { 0 } })));
         }
 
         return single(std::move(block));
@@ -307,6 +386,7 @@ private:
     bool                  declaresStrain_;
     bool                  nonConservative_;
     std::optional<double> uncertainty_;
+    SampleKinds           sampleKinds_;
 };
 
 /*! \brief Plugin callback creating a RecorderModel.
@@ -314,7 +394,8 @@ private:
  * It requests a charge input with the option `request_charges`, declares no strain
  * gradient with `without_strain`, declares the non-conservative force and stress with
  * `non_conservative`, and an energy uncertainty of (atom + 1) times x kJ/mol with
- * `uncertainty=x`.
+ * `uncertainty=x`. `sample_kinds` set to `both`, `other` or `atom_energy` selects the
+ * SampleKinds of the same name.
  */
 inline mta_status_t loadRecorderModel(const char* loadFrom, const char* optionsJson, mta_model_t* model)
 {
@@ -330,11 +411,21 @@ inline mta_status_t loadRecorderModel(const char* loadFrom, const char* optionsJ
         {
             uncertainty = std::stod(options["uncertainty"].get<std::string>());
         }
+        using SampleKinds = RecorderModel::SampleKinds;
+        const auto sampleKinds =
+                std::map<std::string, SampleKinds>{
+                    { "", SampleKinds::Usual },
+                    { "both", SampleKinds::Both },
+                    { "other", SampleKinds::Other },
+                    { "atom_energy", SampleKinds::AtomEnergy },
+                }
+                        .at(options.value("sample_kinds", ""));
         *model = metatomic::BaseModel::to_mta_model(
                 std::make_unique<RecorderModel>(options.contains("request_charges"),
                                                 !options.contains("without_strain"),
                                                 options.contains("non_conservative"),
-                                                uncertainty));
+                                                uncertainty,
+                                                sampleKinds));
         return MTA_SUCCESS;
     }
     catch (const std::exception& e)

@@ -122,12 +122,17 @@ static std::string quantity_name(const std::string& base, const std::optional<st
     return base;
 }
 
+/*! \brief The output \p name of \p outputs with \p sampleKind, or nullptr.
+ *
+ * A model can declare the same name once per sample kind, each with its own gradients.
+ */
 static const metatomic::Quantity* find_output(const std::vector<metatomic::Quantity>& outputs,
-                                              const std::string&                      name)
+                                              const std::string&                      name,
+                                              metatomic::SampleKind                   sampleKind)
 {
     for (const auto& output : outputs)
     {
-        if (output.name() == name)
+        if (output.name() == name && output.sample_kind() == sampleKind)
         {
             return &output;
         }
@@ -437,15 +442,24 @@ MetatomicForceProvider::MetatomicForceProvider(const MetatomicOptions& options,
     const auto& params       = options_.params_;
     const auto& modelOutputs = data_->capabilities.outputs();
     data_->energyName        = quantity_name("energy", output_variant(params.variant, ""));
-    const auto* energyCap    = find_output(modelOutputs, data_->energyName);
+    // TorchScript models compute gradients by autograd for the energy per system only, and can
+    // declare an energy per atom without gradients before it. The energy per atom, summed over
+    // the atoms, is only used by models without an energy per system.
+    const auto* energyCap = find_output(modelOutputs, data_->energyName, metatomic::SampleKind::System);
+    if (energyCap == nullptr)
+    {
+        energyCap = find_output(modelOutputs, data_->energyName, metatomic::SampleKind::Atom);
+    }
     if (energyCap == nullptr)
     {
         GMX_THROW(InconsistentInputError(
-                formatString("The metatomic model at '%s' does not provide an '%s' output. Check "
-                             "metatomic-variant.",
+                formatString("The metatomic model at '%s' provides no '%s' output per system or "
+                             "per atom. Check metatomic-variant.",
                              params.modelPath_.c_str(),
                              data_->energyName.c_str())));
     }
+    const char* energyKind =
+            energyCap->sample_kind() == metatomic::SampleKind::System ? "per-system" : "per-atom";
 
     data_->nonConservative = params.nonConservative;
     // where the virial of the model comes from, for the messages when it does not
@@ -459,12 +473,14 @@ MetatomicForceProvider::MetatomicForceProvider(const MetatomicOptions& options,
         if (!declares(metatomic::Gradients::Positions))
         {
             GMX_THROW(InconsistentInputError(
-                    formatString("The model's '%s' output does not declare gradients with respect "
-                                 "to positions, which GROMACS needs for the forces.",
+                    formatString("The model's %s '%s' output does not declare gradients with "
+                                 "respect to positions, which GROMACS needs for the forces.",
+                                 energyKind,
                                  data_->energyName.c_str())));
         }
         data_->modelVirial = declares(metatomic::Gradients::Strain);
-        virialSource       = formatString("the strain gradient of '%s'", data_->energyName.c_str());
+        virialSource       = formatString(
+                "the strain gradient of the %s '%s'", energyKind, data_->energyName.c_str());
     }
     {
         // Models may compute the strain gradient only on request, so it is only
@@ -491,10 +507,9 @@ MetatomicForceProvider::MetatomicForceProvider(const MetatomicOptions& options,
 
     if (params.uncertaintyThreshold != "off")
     {
-        const auto  uqName = quantity_name("energy_uncertainty",
+        const auto uqName = quantity_name("energy_uncertainty",
                                           output_variant(params.variant, params.variantEnergyUq));
-        const auto* uqCap  = find_output(modelOutputs, uqName);
-        if (uqCap != nullptr && uqCap->sample_kind() == metatomic::SampleKind::Atom)
+        if (find_output(modelOutputs, uqName, metatomic::SampleKind::Atom) != nullptr)
         {
             data_->uqName  = uqName;
             data_->uqIndex = data_->requested.size();
@@ -520,11 +535,11 @@ MetatomicForceProvider::MetatomicForceProvider(const MetatomicOptions& options,
         // non_conservative_force is always per atom
         const auto forceName = quantity_name(
                 "non_conservative_force", output_variant(params.variant, params.variantNcForces));
-        if (find_output(modelOutputs, forceName) == nullptr)
+        if (find_output(modelOutputs, forceName, metatomic::SampleKind::Atom) == nullptr)
         {
             GMX_THROW(InconsistentInputError(
-                    formatString("The metatomic model does not provide a '%s' output, which "
-                                 "metatomic-non-conservative = yes needs.",
+                    formatString("The metatomic model does not provide a per-atom '%s' output, "
+                                 "which metatomic-non-conservative = yes needs.",
                                  forceName.c_str())));
         }
         data_->ncForceIndex = data_->requested.size();
@@ -537,8 +552,8 @@ MetatomicForceProvider::MetatomicForceProvider(const MetatomicOptions& options,
 
         const auto stressName = quantity_name(
                 "non_conservative_stress", output_variant(params.variant, params.variantNcStress));
-        virialSource = formatString("the '%s' output", stressName.c_str());
-        if (find_output(modelOutputs, stressName) != nullptr)
+        virialSource = formatString("the per-system '%s' output", stressName.c_str());
+        if (find_output(modelOutputs, stressName, metatomic::SampleKind::System) != nullptr)
         {
             data_->modelVirial   = true;
             data_->ncStressIndex = data_->requestedWithVirial.size();
