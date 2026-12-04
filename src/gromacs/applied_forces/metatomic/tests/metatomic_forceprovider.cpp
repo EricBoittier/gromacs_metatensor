@@ -524,6 +524,16 @@ TEST_F(MetatomicForceProviderTest, SumsTheEnergyPerAtomOfModelsWithoutEnergyPerS
         EXPECT_NEAR(force, forces_[0][d], c_tolerance * std::abs(force)) << "dimension " << d;
         EXPECT_NEAR(-force, forces_[1][d], c_tolerance * std::abs(force)) << "dimension " << d;
     }
+    // half the sum of the strain gradients of both atom energies, c_spring d (x) d each, which
+    // is -0.5 sum_i x_i (x) F_i
+    for (int a = 0; a < 3; ++a)
+    {
+        for (int b = 0; b < 3; ++b)
+        {
+            const double virial = RecorderModel::c_spring * distance_[a] * distance_[b];
+            EXPECT_NEAR(virial, virial_[a][b], c_tolerance * springEnergy) << "virial " << a << ", " << b;
+        }
+    }
 }
 
 TEST_F(MetatomicForceProviderTest, RejectsOutputsOfAnotherSampleKind)

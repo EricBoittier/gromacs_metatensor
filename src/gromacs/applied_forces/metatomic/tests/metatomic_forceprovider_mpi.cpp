@@ -63,6 +63,7 @@
 #include "gromacs/utility/loggerbuilder.h"
 #include "gromacs/utility/mpicomm.h"
 #include "gromacs/utility/stringstream.h"
+#include "gromacs/utility/vec.h"
 
 #include "testutils/mpitest.h"
 #include "testutils/testasserts.h"
@@ -87,6 +88,8 @@ struct Evaluation
     double energy;
     //! The forces on the home atoms of this rank
     std::vector<RVec> forces;
+    //! The virial of this rank
+    matrix virial;
 };
 
 /*! \brief Evaluate the recorder model once on the argon atoms at \p positions.
@@ -141,13 +144,14 @@ Evaluation evaluate(const MpiComm&           mpiComm,
                 box, x, {}, {}, mpiComm.isParallel() ? std::optional(ArrayRef<const int>(homeAtoms)) : std::nullopt));
 
         evaluation.forces.assign(x.size(), RVec(0, 0, 0));
-        ForceWithVirial     forceWithVirial(evaluation.forces, false);
+        ForceWithVirial     forceWithVirial(evaluation.forces, true);
         gmx_enerdata_t      enerd(1, nullptr);
         ForceProviderOutput output(&forceWithVirial, &enerd);
         provider.calculateForces(
                 ForceProviderInput(x, static_cast<int>(x.size()), {}, {}, 0.0, 0, box, mpiComm, nullptr),
                 &output);
         evaluation.energy = enerd.term[InteractionFunction::MetatomicPotentialEnergy];
+        copy_mat(forceWithVirial.getVirial(), evaluation.virial);
     }
     done_atom(&options.params_.atoms_);
     evaluation.warnings = warnings.toString();
@@ -188,7 +192,8 @@ TEST(MetatomicForceProviderMpi, CountsUncertaintiesWithARankWithoutAtoms)
 
 /* A model with an energy per atom only: each rank sums the energies of its home atoms,
  * and the gradients of these energies with respect to the atoms of the other rank are
- * forces on those atoms. The two ranks together give the energy and forces of one rank.
+ * forces on those atoms. The two ranks together give the energy, forces and virial of
+ * one rank.
  */
 TEST(MetatomicForceProviderMpi, SumsTheEnergyPerAtomOverRanks)
 {
@@ -218,6 +223,17 @@ TEST(MetatomicForceProviderMpi, SumsTheEnergyPerAtomOverRanks)
                                parallel.forces[k][d],
                                relativeToleranceAsFloatingPoint(10, 1e-6))
                     << "atom " << homeAtoms[k] << ", dimension " << d;
+        }
+    }
+    matrix virial;
+    copy_mat(parallel.virial, virial);
+    mpiComm.sumReduce(DIM * DIM, virial[0]);
+    for (int a = 0; a < DIM; ++a)
+    {
+        for (int b = 0; b < DIM; ++b)
+        {
+            EXPECT_REAL_EQ_TOL(reference.virial[a][b], virial[a][b], relativeToleranceAsFloatingPoint(10, 1e-6))
+                    << "virial " << a << ", " << b;
         }
     }
 }

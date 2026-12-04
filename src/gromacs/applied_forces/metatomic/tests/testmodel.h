@@ -110,7 +110,8 @@ public:
      * constant to the other atoms of the system, in kJ/mol/nm^2.
      *
      * The energy of atom i is c_atomEnergy + c_spring / 2 sum_j |x_j - x_i|^2, over the
-     * other atoms j of the system, without periodic images.
+     * other atoms j of the system, without periodic images. Its strain gradient is
+     * c_spring sum_j (x_j - x_i) (x) (x_j - x_i).
      */
     static constexpr double c_atomEnergy = 1.5;
     static constexpr double c_spring     = 10.0;
@@ -264,7 +265,7 @@ private:
     /*! \brief A zero energy per system, or the energy per atom of c_atomEnergy and c_spring,
      * for the atoms in \p selectedAtoms or all, with the gradients in \p gradients.
      *
-     * The positions gradient of the energy per atom is that of the springs, the others are zero.
+     * The gradients of the energy per atom are those of the springs, the others are zero.
      */
     static metatensor::TensorMap energy(const metatomic::System&                 system,
                                         const std::optional<metatensor::Labels>& selectedAtoms,
@@ -358,15 +359,31 @@ private:
         if (has(metatomic::Gradients::Strain))
         {
             ++strainRequests;
-            block.add_gradient("strain",
-                               metatensor::TensorBlock(
-                                       std::make_unique<metatensor::SimpleDataArray<double>>(
-                                               std::vector<uintptr_t>{ nRows, 3, 3, 1 },
-                                               std::vector<double>(9 * nRows)),
-                                       metatensor::Labels({ "sample" }, rows.data(), nRows),
-                                       { metatensor::Labels({ "xyz_1" }, { { 0 }, { 1 }, { 2 } }),
-                                         metatensor::Labels({ "xyz_2" }, { { 0 }, { 1 }, { 2 } }) },
-                                       metatensor::Labels({ "energy" }, { { 0 } })));
+            std::vector<double> strainValues(9 * nRows);
+            for (size_t row = 0; row < nRows && atomEnergy; ++row)
+            {
+                for (size_t other = 0; other < nAtoms; ++other)
+                {
+                    for (size_t a = 0; a < 3; ++a)
+                    {
+                        for (size_t b = 0; b < 3; ++b)
+                        {
+                            strainValues[9 * row + 3 * a + b] +=
+                                    c_spring * (x[3 * other + a] - x[3 * atoms[row] + a])
+                                    * (x[3 * other + b] - x[3 * atoms[row] + b]);
+                        }
+                    }
+                }
+            }
+            block.add_gradient(
+                    "strain",
+                    metatensor::TensorBlock(
+                            std::make_unique<metatensor::SimpleDataArray<double>>(
+                                    std::vector<uintptr_t>{ nRows, 3, 3, 1 }, std::move(strainValues)),
+                            metatensor::Labels({ "sample" }, rows.data(), nRows),
+                            { metatensor::Labels({ "xyz_1" }, { { 0 }, { 1 }, { 2 } }),
+                              metatensor::Labels({ "xyz_2" }, { { 0 }, { 1 }, { 2 } }) },
+                            metatensor::Labels({ "energy" }, { { 0 } })));
         }
 
         return single(std::move(block));
