@@ -44,6 +44,7 @@
 
 #include <cmath>
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <fstream>
@@ -106,8 +107,8 @@ constexpr double c_forceRelative   = 5.0e-5;
 
 /*! \brief An argon system for the model.
  *
- * The model cutoff must stay below half the shortest distance between the
- * periodic images, which is 0.5 nm in the skewed box.
+ * The model cutoff and rlist must stay within the limit GROMACS sets for the box
+ * (max_cutoff2 in pbc.cpp), which is 1.0 nm in the skewed box.
  */
 struct ArgonCase
 {
@@ -192,8 +193,9 @@ std::string argonTopology(int numAtoms)
 
 struct AnalyticLennardJones
 {
-    double            energy   = 0.0;
-    int               numPairs = 0;
+    double            energy          = 0.0;
+    int               numPairs        = 0;
+    double            cutoffClearance = HUGE_VAL; //!< smallest |r - cutoff| over all pairs, in nm
     std::vector<RVec> forces;
 };
 
@@ -221,7 +223,9 @@ AnalyticLennardJones analyticLennardJones(ArrayRef<const RVec> positions, const 
             rvec dx;
             pbc_dx(&pbc, positions[j].as_vec(), positions[i].as_vec(), dx);
             const double r2 = dx[XX] * dx[XX] + dx[YY] * dx[YY] + dx[ZZ] * dx[ZZ];
-            if (r2 > cutoff * cutoff)
+            result.cutoffClearance = std::min(result.cutoffClearance, std::abs(std::sqrt(r2) - cutoff));
+            // the model leaves out pairs at the cutoff
+            if (r2 >= cutoff * cutoff)
             {
                 continue;
             }
@@ -408,6 +412,8 @@ TEST_P(MetatomicForceProviderTest, MatchesAnalyticLennardJones)
         }
         const auto expected = analyticLennardJones(trajectoryFrame.x(), box, GetParam().cutoff);
         numPairs += expected.numPairs;
+        // a pair at the cutoff would make the comparison depend on rounding
+        EXPECT_GT(expected.cutoffClearance, 1e-3);
         ASSERT_EQ(trajectoryFrame.f().size(), expected.forces.size());
         EXPECT_REAL_EQ_TOL(expected.energy, energyFrame.at(metatomicName), analyticTolerance);
         EXPECT_REAL_EQ_TOL(0.0, energyFrame.at(ljName), absoluteTolerance(1.0e-4));
