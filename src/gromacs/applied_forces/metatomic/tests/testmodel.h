@@ -61,10 +61,10 @@ namespace gmx::test
  *
  * It reads no pairs, can request a charge input that GROMACS does not provide or leave
  * out the strain gradient, and counts the evaluations that ask it for the strain gradient.
- * It can also declare the non-conservative force and stress, with the values of
- * ncForce() and ncStress(), and a per-atom energy uncertainty of (atom + 1) times a
- * given value. SampleKinds sets the sample kinds it declares its outputs with, and
- * \p interactionRange the range it declares, in nm.
+ * It can also declare the non-conservative force and, unless it leaves out the strain
+ * gradient, stress, with the values of ncForce() and ncStress(), and a per-atom energy
+ * uncertainty of (atom + 1) times a given value. SampleKinds sets the sample kinds it
+ * declares its outputs with, and \p interactionRange the range it declares, in nm.
  */
 class RecorderModel final : public metatomic::BaseModel
 {
@@ -245,6 +245,9 @@ private:
                                       .unit(c_ncForceUnit)
                                       .sample_kind(metatomic::SampleKind::Atom)
                                       .build());
+        }
+        if (nonConservative_ && declaresStrain_)
+        {
             outputs.push_back(metatomic::Quantity::builder()
                                       .name("non_conservative_stress")
                                       .unit(c_ncStressUnit)
@@ -454,10 +457,11 @@ private:
 /*! \brief Plugin callback creating a RecorderModel.
  *
  * It requests a charge input with the option `request_charges`, declares no strain
- * gradient with `without_strain`, declares the non-conservative force and stress with
- * `non_conservative`, and an energy uncertainty of (atom + 1) times x kJ/mol with
- * `uncertainty=x`. `sample_kinds` set to `both`, `other` or `atom_energy` selects the
- * SampleKinds of the same name, and `interaction_range=r` declares a range of r nm.
+ * gradient and no non-conservative stress with `without_strain`, declares the
+ * non-conservative force and stress with `non_conservative`, and an energy uncertainty of
+ * (atom + 1) times x kJ/mol with `uncertainty=x`. `sample_kinds` set to `both`, `other` or
+ * `atom_energy` selects the SampleKinds of the same name, and `interaction_range=r` declares
+ * a range of r nm.
  */
 inline mta_status_t loadRecorderModel(const char* loadFrom, const char* optionsJson, mta_model_t* model)
 {

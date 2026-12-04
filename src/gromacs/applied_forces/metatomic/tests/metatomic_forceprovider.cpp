@@ -57,6 +57,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -452,7 +453,6 @@ TEST_F(MetatomicForceProviderTest, PressureCouplingNeedsTheStrainGradient)
 TEST_F(MetatomicForceProviderTest, AppliesNonConservativeForcesAndStress)
 {
     options_.params_.nonConservative  = true;
-    options_.params_.modelOptions     = R"(non_conservative="")";
     options_.params_.checkConsistency = true;
     const double forceFactor =
             metatomic::unit_conversion_factor(RecorderModel::c_ncForceUnit, "kJ/mol/nm");
@@ -460,8 +460,14 @@ TEST_F(MetatomicForceProviderTest, AppliesNonConservativeForcesAndStress)
             metatomic::unit_conversion_factor(RecorderModel::c_ncStressUnit, "kJ/mol/nm^3");
     const double volume = det(c_cubicBox);
 
-    for (const bool computeVirial : { false, true })
+    // with "both", the model declares the force per system and the stress per atom first
+    for (const auto& [modelOptions, computeVirial] :
+         { std::pair(R"(non_conservative="")", false),
+           std::pair(R"(non_conservative="")", true),
+           std::pair(R"(non_conservative="" sample_kinds="both")", true) })
     {
+        SCOPED_TRACE(modelOptions);
+        options_.params_.modelOptions = modelOptions;
         evaluate(c_cubicBox, RVec(0.21, 0.24, 0.17), IVec(0, 0, 0), computeVirial);
         for (size_t atom = 0; atom < 2; ++atom)
         {
@@ -484,6 +490,30 @@ TEST_F(MetatomicForceProviderTest, AppliesNonConservativeForcesAndStress)
             }
         }
     }
+}
+
+TEST_F(MetatomicForceProviderTest, WarnsThatANonConservativeModelWithoutStressAddsNoVirial)
+{
+    options_.params_.nonConservative = true;
+    options_.params_.modelOptions    = R"(non_conservative="" without_strain="")";
+    EXPECT_THAT(setupWarnings(),
+                HasSubstr("does not provide the per-system 'non_conservative_stress' output, so "
+                          "it adds zero to the virial"));
+    evaluate(c_cubicBox, RVec(0.21, 0.24, 0.17), IVec(0, 0, 0), true);
+    // the forces are still applied
+    const double force =
+            RecorderModel::ncForce(1, 2)
+            * metatomic::unit_conversion_factor(RecorderModel::c_ncForceUnit, "kJ/mol/nm");
+    EXPECT_NEAR(force, forces_[1][2], c_tolerance * std::abs(force));
+    for (int a = 0; a < 3; ++a)
+    {
+        for (int b = 0; b < 3; ++b)
+        {
+            EXPECT_EQ(0, virial_[a][b]) << "virial " << a << ", " << b;
+        }
+    }
+    options_.params_.pressureCoupling = true;
+    EXPECT_THROW_GMX(MetatomicForceProvider provider(options_, logger_, mpiComm_), InconsistentInputError);
 }
 
 TEST_F(MetatomicForceProviderTest, NonConservativeModeNeedsTheNonConservativeForce)
