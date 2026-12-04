@@ -41,6 +41,7 @@
 #include "gmxpre.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -64,6 +65,7 @@
 #include "gromacs/utility/stringstream.h"
 
 #include "testutils/mpitest.h"
+#include "testutils/testasserts.h"
 
 #include "testmodel.h"
 
@@ -76,25 +78,43 @@ namespace
 
 using ::testing::HasSubstr;
 
-/*! \brief The warnings logged by the main rank after one evaluation of two argon atoms
- *
- * Each atom has an energy uncertainty of 12 kJ/mol or more, above the threshold of
- * 10 kJ/mol. \p homeAtoms are the global indices of the atoms on this rank.
- */
-std::string uncertaintyWarnings(const MpiComm& mpiComm, const std::vector<int>& homeAtoms)
+//! What one evaluation of the force provider gave on this rank.
+struct Evaluation
 {
+    //! The warnings of the main rank
+    std::string warnings;
+    //! The energy of the home atoms of this rank
+    double energy;
+    //! The forces on the home atoms of this rank
+    std::vector<RVec> forces;
+};
+
+/*! \brief Evaluate the recorder model once on the argon atoms at \p positions.
+ *
+ * \p homeAtoms are the global indices of the atoms on this rank, \p modelOptions the
+ * options of the recorder model, and the uncertainty threshold is 10 kJ/mol.
+ */
+Evaluation evaluate(const MpiComm&           mpiComm,
+                    const std::vector<RVec>& positions,
+                    const std::vector<int>&  homeAtoms,
+                    const std::string&       modelOptions)
+{
+    const int           numAtoms = static_cast<int>(positions.size());
     MetatomicOptions    options;
     LocalAtomSetManager atomSets;
-    init_t_atoms(&options.params_.atoms_, 2, false);
-    options.params_.atoms_.atom[0].atomnumber = 18;
-    options.params_.atoms_.atom[1].atomnumber = 18;
-    options.params_.active                    = true;
-    options.params_.modelPath_                = "gromacs-test-recorder-model";
-    options.params_.modelOptions              = R"(uncertainty="12")";
-    options.params_.uncertaintyThreshold      = "10";
-    options.params_.mtaIndices_               = { 0, 1 };
-    options.params_.numAtoms_                 = 2;
-    options.params_.mtaAtoms_                 = std::make_unique<LocalAtomSet>(
+    init_t_atoms(&options.params_.atoms_, numAtoms, false);
+    for (int atom = 0; atom < numAtoms; ++atom)
+    {
+        options.params_.atoms_.atom[atom].atomnumber = 18;
+        options.params_.mtaIndices_.push_back(atom);
+    }
+    options.params_.active               = true;
+    options.params_.modelPath_           = "gromacs-test-recorder-model";
+    options.params_.modelOptions         = modelOptions;
+    options.params_.uncertaintyThreshold = "10";
+    options.params_.checkConsistency     = true;
+    options.params_.numAtoms_            = numAtoms;
+    options.params_.mtaAtoms_            = std::make_unique<LocalAtomSet>(
             atomSets.add(ArrayRef<const Index>(options.params_.mtaIndices_)));
     options.params_.pbcType_ = std::make_unique<PbcType>(PbcType::Xyz);
 
@@ -107,30 +127,35 @@ std::string uncertaintyWarnings(const MpiComm& mpiComm, const std::vector<int>& 
     }
     const LoggerOwner logger = builder.build();
 
+    Evaluation evaluation;
     {
         MetatomicForceProvider provider(options, logger.logger(), mpiComm);
 
-        // the two atoms are far apart
         const matrix      box = { { 3, 0, 0 }, { 0, 3, 0 }, { 0, 0, 3 } };
         std::vector<RVec> x;
         for (int atom : homeAtoms)
         {
-            x.push_back(atom == 0 ? RVec(0.5, 0.5, 0.5) : RVec(2, 2, 2));
+            x.push_back(positions[atom]);
         }
-        provider.gatherAtomNumbersIndices(
-                MDModulesAtomsRedistributedSignal(box, x, {}, {}, ArrayRef<const int>(homeAtoms)));
+        provider.gatherAtomNumbersIndices(MDModulesAtomsRedistributedSignal(
+                box, x, {}, {}, mpiComm.isParallel() ? std::optional(ArrayRef<const int>(homeAtoms)) : std::nullopt));
 
-        std::vector<RVec>   forces(x.size(), RVec(0, 0, 0));
-        ForceWithVirial     forceWithVirial(forces, false);
+        evaluation.forces.assign(x.size(), RVec(0, 0, 0));
+        ForceWithVirial     forceWithVirial(evaluation.forces, false);
         gmx_enerdata_t      enerd(1, nullptr);
         ForceProviderOutput output(&forceWithVirial, &enerd);
         provider.calculateForces(
                 ForceProviderInput(x, static_cast<int>(x.size()), {}, {}, 0.0, 0, box, mpiComm, nullptr),
                 &output);
+        evaluation.energy = enerd.term[InteractionFunction::MetatomicPotentialEnergy];
     }
     done_atom(&options.params_.atoms_);
-    return warnings.toString();
+    evaluation.warnings = warnings.toString();
+    return evaluation;
 }
+
+//! Two argon atoms far apart, each with an energy uncertainty of 12 kJ/mol or more.
+const std::vector<RVec> c_farApart = { RVec(0.5, 0.5, 0.5), RVec(2, 2, 2) };
 
 TEST(MetatomicForceProviderMpi, CountsAtomsAboveTheUncertaintyThresholdOnAllRanks)
 {
@@ -138,10 +163,10 @@ TEST(MetatomicForceProviderMpi, CountsAtomsAboveTheUncertaintyThresholdOnAllRank
     ASSERT_TRUE(registerRecorderPlugin());
     const MpiComm mpiComm(MPI_COMM_WORLD);
     // one atom on each rank
-    const std::string warnings = uncertaintyWarnings(mpiComm, { mpiComm.rank() });
+    const auto evaluation = evaluate(mpiComm, c_farApart, { mpiComm.rank() }, R"(uncertainty="12")");
     if (mpiComm.rank() == 0)
     {
-        EXPECT_THAT(warnings, HasSubstr("uncertainty on atomic energies for 2 atoms is larger"));
+        EXPECT_THAT(evaluation.warnings, HasSubstr("uncertainty on atomic energies for 2 atoms is larger"));
     }
 }
 
@@ -151,11 +176,49 @@ TEST(MetatomicForceProviderMpi, CountsUncertaintiesWithARankWithoutAtoms)
     ASSERT_TRUE(registerRecorderPlugin());
     const MpiComm mpiComm(MPI_COMM_WORLD);
     // both atoms on rank 1: rank 0 evaluates nothing but logs the count of rank 1
-    const std::string warnings = uncertaintyWarnings(
-            mpiComm, mpiComm.rank() == 1 ? std::vector<int>{ 0, 1 } : std::vector<int>{});
+    const auto evaluation = evaluate(mpiComm,
+                                     c_farApart,
+                                     mpiComm.rank() == 1 ? std::vector<int>{ 0, 1 } : std::vector<int>{},
+                                     R"(uncertainty="12")");
     if (mpiComm.rank() == 0)
     {
-        EXPECT_THAT(warnings, HasSubstr("uncertainty on atomic energies for 2 atoms is larger"));
+        EXPECT_THAT(evaluation.warnings, HasSubstr("uncertainty on atomic energies for 2 atoms is larger"));
+    }
+}
+
+/* A model with an energy per atom only: each rank sums the energies of its home atoms,
+ * and the gradients of these energies with respect to the atoms of the other rank are
+ * forces on those atoms. The two ranks together give the energy and forces of one rank.
+ */
+TEST(MetatomicForceProviderMpi, SumsTheEnergyPerAtomOverRanks)
+{
+    GMX_MPI_TEST(RequireRankCount<2>);
+    ASSERT_TRUE(registerRecorderPlugin());
+    const MpiComm mpiComm(MPI_COMM_WORLD);
+    // within 2 nm of each other, so that every rank sees all atoms
+    const std::vector<RVec> positions = {
+        RVec(0.5, 0.5, 0.5), RVec(0.9, 0.6, 0.5), RVec(1.6, 0.7, 0.6), RVec(2.1, 0.5, 0.4)
+    };
+    const std::string modelOptions = R"(sample_kinds="atom_energy" interaction_range="2")";
+
+    const auto reference =
+            evaluate(MpiComm(MpiComm::SingleRank{}), positions, { 0, 1, 2, 3 }, modelOptions);
+    const std::vector<int> homeAtoms =
+            mpiComm.rank() == 0 ? std::vector<int>{ 0, 1 } : std::vector<int>{ 2, 3 };
+    const auto parallel = evaluate(mpiComm, positions, homeAtoms, modelOptions);
+
+    double energy = parallel.energy;
+    mpiComm.sumReduce(1, &energy);
+    EXPECT_REAL_EQ_TOL(reference.energy, energy, relativeToleranceAsFloatingPoint(reference.energy, 1e-6));
+    for (size_t k = 0; k < homeAtoms.size(); ++k)
+    {
+        for (int d = 0; d < DIM; ++d)
+        {
+            EXPECT_REAL_EQ_TOL(reference.forces[homeAtoms[k]][d],
+                               parallel.forces[k][d],
+                               relativeToleranceAsFloatingPoint(10, 1e-6))
+                    << "atom " << homeAtoms[k] << ", dimension " << d;
+        }
     }
 }
 

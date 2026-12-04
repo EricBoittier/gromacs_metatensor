@@ -63,7 +63,8 @@ namespace gmx::test
  * out the strain gradient, and counts the evaluations that ask it for the strain gradient.
  * It can also declare the non-conservative force and stress, with the values of
  * ncForce() and ncStress(), and a per-atom energy uncertainty of (atom + 1) times a
- * given value. SampleKinds sets the sample kinds it declares its outputs with.
+ * given value. SampleKinds sets the sample kinds it declares its outputs with, and
+ * \p interactionRange the range it declares, in nm.
  */
 class RecorderModel final : public metatomic::BaseModel
 {
@@ -83,14 +84,16 @@ public:
 
     RecorderModel(bool                  requestCharges,
                   bool                  declaresStrain,
-                  bool                  nonConservative = false,
-                  std::optional<double> uncertainty     = std::nullopt,
-                  SampleKinds           sampleKinds     = SampleKinds::Usual) :
+                  bool                  nonConservative  = false,
+                  std::optional<double> uncertainty      = std::nullopt,
+                  SampleKinds           sampleKinds      = SampleKinds::Usual,
+                  double                interactionRange = 0.0) :
         requestCharges_(requestCharges),
         declaresStrain_(declaresStrain),
         nonConservative_(nonConservative),
         uncertainty_(uncertainty),
-        sampleKinds_(sampleKinds)
+        sampleKinds_(sampleKinds),
+        interactionRange_(interactionRange)
     {
     }
 
@@ -103,13 +106,14 @@ public:
     static double                ncStress(size_t a, size_t b) { return 0.01 * (3 * a + b + 1); }
     static constexpr const char* c_ncForceUnit  = "eV/Angstrom";
     static constexpr const char* c_ncStressUnit = "eV/Angstrom^3";
-    //! Energy of each atom when it is asked per atom, in kJ/mol.
+    /*! \brief Energy of each atom when it is asked per atom, in kJ/mol, and the spring
+     * constant to the other atoms of the system, in kJ/mol/nm^2.
+     *
+     * The energy of atom i is c_atomEnergy + c_spring / 2 sum_j |x_j - x_i|^2, over the
+     * other atoms j of the system, without periodic images.
+     */
     static constexpr double c_atomEnergy = 1.5;
-    //! Gradient of the energy of atom \p i with respect to the position of atom \p j along \p d, in kJ/mol/nm.
-    static double atomEnergyGradient(size_t i, size_t j, size_t d)
-    {
-        return 0.1 * (i + 1) * (j + 2) * (d + 1);
-    }
+    static constexpr double c_spring     = 10.0;
 
     metatomic::ModelCapabilities capabilities() const override
     {
@@ -155,7 +159,7 @@ public:
         }
         return metatomic::ModelCapabilities::builder()
                 .atomic_types({ 18 })
-                .interaction_range(0.0)
+                .interaction_range(interactionRange_)
                 .length_unit("nm")
                 .supported_devices({ metatomic::ModelCapabilities::Device::CPU })
                 .dtype(metatomic::ModelCapabilities::DType::Float64)
@@ -189,7 +193,7 @@ public:
     }
 
     std::vector<metatensor::TensorMap> execute_inner(const std::vector<metatomic::System>& systems,
-                                                     std::optional<metatensor::Labels> /*selectedAtoms*/,
+                                                     std::optional<metatensor::Labels> selectedAtoms,
                                                      const std::vector<metatomic::Quantity>& requestedOutputs) override
     {
         std::vector<metatensor::TensorMap> outputs;
@@ -198,7 +202,8 @@ public:
             const auto& name = output.name();
             if (name == "energy")
             {
-                outputs.push_back(energy(systems.at(0).size(), output.sample_kind(), output.gradients()));
+                outputs.push_back(energy(
+                        systems.at(0), selectedAtoms, output.sample_kind(), output.gradients()));
             }
             else if (name == "non_conservative_force")
             {
@@ -256,29 +261,60 @@ private:
         return outputs;
     }
 
-    /*! \brief A zero energy per system, or c_atomEnergy per atom, with the gradients in \p gradients.
+    /*! \brief A zero energy per system, or the energy per atom of c_atomEnergy and c_spring,
+     * for the atoms in \p selectedAtoms or all, with the gradients in \p gradients.
      *
-     * The positions gradient of the energy per atom is atomEnergyGradient(), the others are zero.
+     * The positions gradient of the energy per atom is that of the springs, the others are zero.
      */
-    static metatensor::TensorMap energy(size_t                                   nAtoms,
+    static metatensor::TensorMap energy(const metatomic::System&                 system,
+                                        const std::optional<metatensor::Labels>& selectedAtoms,
                                         metatomic::SampleKind                    sampleKind,
                                         const std::vector<metatomic::Gradients>& gradients)
     {
         const auto has = [&gradients](metatomic::Gradients gradient)
         { return std::find(gradients.begin(), gradients.end(), gradient) != gradients.end(); };
-        const bool           atomEnergy = sampleKind == metatomic::SampleKind::Atom;
-        const size_t         nRows      = atomEnergy ? nAtoms : 1;
+        const size_t nAtoms    = system.size();
+        const auto   positions = system.positions();
+        const auto*  x         = reinterpret_cast<const double*>(
+                static_cast<const char*>(positions->dl_tensor.data) + positions->dl_tensor.byte_offset);
+        const bool atomEnergy = sampleKind == metatomic::SampleKind::Atom;
+        // the atoms with an energy, one row each, or the system in one row
+        std::vector<int32_t> atoms;
+        for (size_t atom = 0; atom < nAtoms && atomEnergy; ++atom)
+        {
+            if (!selectedAtoms.has_value()
+                || selectedAtoms->position({ 0, static_cast<int32_t>(atom) }).has_value())
+            {
+                atoms.push_back(static_cast<int32_t>(atom));
+            }
+        }
+        const size_t         nRows = atomEnergy ? atoms.size() : 1;
         std::vector<int32_t> samples;
         std::vector<int32_t> rows;
+        std::vector<double>  values;
         for (size_t row = 0; row < nRows; ++row)
         {
-            samples.insert(samples.end(), { 0, static_cast<int32_t>(row) });
             rows.push_back(static_cast<int32_t>(row));
+            if (!atomEnergy)
+            {
+                values.push_back(0.0);
+                continue;
+            }
+            samples.insert(samples.end(), { 0, atoms[row] });
+            double energy = c_atomEnergy;
+            for (size_t other = 0; other < nAtoms; ++other)
+            {
+                for (size_t d = 0; d < 3; ++d)
+                {
+                    const double dx = x[3 * other + d] - x[3 * atoms[row] + d];
+                    energy += 0.5 * c_spring * dx * dx;
+                }
+            }
+            values.push_back(energy);
         }
         auto block = metatensor::TensorBlock(
                 std::make_unique<metatensor::SimpleDataArray<double>>(
-                        std::vector<uintptr_t>{ nRows, 1 },
-                        std::vector<double>(nRows, atomEnergy ? c_atomEnergy : 0.0)),
+                        std::vector<uintptr_t>{ nRows, 1 }, std::move(values)),
                 atomEnergy ? metatensor::Labels({ "system", "atom" }, samples.data(), nRows)
                            : metatensor::Labels({ "system" }, { { 0 } }),
                 {},
@@ -296,7 +332,15 @@ private:
                                            { static_cast<int32_t>(row), 0, static_cast<int32_t>(atom) });
                     for (size_t d = 0; d < 3; ++d)
                     {
-                        gradientValues.push_back(atomEnergy ? atomEnergyGradient(row, atom, d) : 0.0);
+                        // the springs of atom i pull on the other atoms, and on i
+                        double gradient = 0.0;
+                        for (size_t other = 0; other < nAtoms && atomEnergy; ++other)
+                        {
+                            const size_t i  = atoms[row];
+                            const double dx = x[3 * other + d] - x[3 * i + d];
+                            gradient += atom == i ? -c_spring * dx : (other == atom ? c_spring * dx : 0.0);
+                        }
+                        gradientValues.push_back(gradient);
                     }
                 }
             }
@@ -387,6 +431,7 @@ private:
     bool                  nonConservative_;
     std::optional<double> uncertainty_;
     SampleKinds           sampleKinds_;
+    double                interactionRange_;
 };
 
 /*! \brief Plugin callback creating a RecorderModel.
@@ -395,7 +440,7 @@ private:
  * gradient with `without_strain`, declares the non-conservative force and stress with
  * `non_conservative`, and an energy uncertainty of (atom + 1) times x kJ/mol with
  * `uncertainty=x`. `sample_kinds` set to `both`, `other` or `atom_energy` selects the
- * SampleKinds of the same name.
+ * SampleKinds of the same name, and `interaction_range=r` declares a range of r nm.
  */
 inline mta_status_t loadRecorderModel(const char* loadFrom, const char* optionsJson, mta_model_t* model)
 {
@@ -425,7 +470,8 @@ inline mta_status_t loadRecorderModel(const char* loadFrom, const char* optionsJ
                                                 !options.contains("without_strain"),
                                                 options.contains("non_conservative"),
                                                 uncertainty,
-                                                sampleKinds));
+                                                sampleKinds,
+                                                std::stod(options.value("interaction_range", "0"))));
         return MTA_SUCCESS;
     }
     catch (const std::exception& e)

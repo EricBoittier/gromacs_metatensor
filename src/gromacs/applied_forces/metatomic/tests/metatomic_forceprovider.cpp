@@ -514,17 +514,15 @@ TEST_F(MetatomicForceProviderTest, SumsTheEnergyPerAtomOfModelsWithoutEnergyPerS
     const int strainRequests          = RecorderModel::strainRequests;
     evaluate(c_cubicBox, RVec(0.21, 0.24, 0.17), IVec(0, 0, 0));
     EXPECT_EQ(RecorderModel::strainRequests, strainRequests + 1);
-    EXPECT_REAL_EQ(2 * RecorderModel::c_atomEnergy, energy_);
-    // the force on an atom is minus the sum of the gradients of all atom energies
-    for (size_t atom = 0; atom < 2; ++atom)
+    // each atom has half the energy of the spring between them
+    const double springEnergy = RecorderModel::c_spring * norm2(distance_);
+    EXPECT_NEAR(2 * RecorderModel::c_atomEnergy + springEnergy, energy_, c_tolerance * springEnergy);
+    // the force on an atom is minus the sum of the gradients of both atom energies
+    for (size_t d = 0; d < 3; ++d)
     {
-        for (size_t d = 0; d < 3; ++d)
-        {
-            const double force = -RecorderModel::atomEnergyGradient(0, atom, d)
-                                 - RecorderModel::atomEnergyGradient(1, atom, d);
-            EXPECT_NEAR(force, forces_[atom][d], c_tolerance * std::abs(force))
-                    << "atom " << atom << ", dimension " << d;
-        }
+        const double force = 2 * RecorderModel::c_spring * distance_[d];
+        EXPECT_NEAR(force, forces_[0][d], c_tolerance * std::abs(force)) << "dimension " << d;
+        EXPECT_NEAR(-force, forces_[1][d], c_tolerance * std::abs(force)) << "dimension " << d;
     }
 }
 
