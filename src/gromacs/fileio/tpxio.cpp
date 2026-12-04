@@ -245,7 +245,8 @@ enum class TpxGeneration : int
     AddSizeField, //! TPR header modified for writing as a block.
     AddVSite1,    //! ftupd changed to include VSite1 type.
     AddNNPotIFuncType, //! ftupd changed to include NNPotIFuncType (bumped retrospectively for commit 152bde36).
-    Count              //! Number of entries.
+    AddMetatomicIFuncType, //! ftupd changed to include MetatomicIFuncType.
+    Count                  //! Number of entries.
 };
 
 //! Value of Current TPR generation.
