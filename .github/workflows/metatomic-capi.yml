@@ -3,7 +3,8 @@ name: Metatomic C API
 # Builds metatomic-core at the pinned commit, configures GROMACS with
 # GMX_METATOMIC=ON, and runs the CPU unit tests plus a grompp/mdrun smoke test
 # with the Lennard-Jones plugin of metatomic-core, on one rank and with domain
-# decomposition over two (thread-MPI, and Open MPI).
+# decomposition over two (thread-MPI, and Open MPI). With thread-MPI it also
+# runs mdrun-metatomic-test on one, two and four ranks.
 
 on:
   # Branches under review run through their pull request; a push trigger for
@@ -119,10 +120,6 @@ jobs:
             -DCMAKE_PREFIX_PATH="$METATENSOR_PREFIX"
           cmake --build core-build
           cmake --install core-build
-          # the unit tests load the Lennard-Jones model of this plugin through the
-          # default search next to libmetatomic, and skip when it is missing; the
-          # smoke test runs it through grompp and mdrun
-          test -f prefix/libexec/metatomic/metatomic-lj-plugin.so
 
       - name: ccache files
         uses: actions/cache@v5
@@ -133,6 +130,10 @@ jobs:
 
       - name: Configure GROMACS
         run: |
+          # the unit tests load the Lennard-Jones model of this plugin through the
+          # default search next to libmetatomic, and skip when it is missing; the
+          # smoke test runs it through grompp and mdrun
+          test -f prefix/libexec/metatomic/metatomic-lj-plugin.so
           cmake -S gromacs -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
@@ -146,7 +147,8 @@ jobs:
       - name: Build
         run: |
           ccache -z
-          cmake --build build --target gmx mta_applied_forces-mpi-test ${TESTS:-$GMX_TESTS}
+          cmake --build build --target gmx mta_applied_forces-mpi-test ${TESTS:-$GMX_TESTS} \
+            ${{ matrix.mpi == 'thread' && 'mdrun-metatomic-test' || '' }}
           ccache -s
 
       - name: Run unit tests
@@ -167,6 +169,25 @@ jobs:
           else
             build/bin/mta_applied_forces-mpi-test -ntmpi 2
           fi
+
+      # The one-rank reference of the multi-rank comparison runs in the test
+      # process, which needs thread-MPI. Each rank count runs only the two tests
+      # that apply to it; they skip when the Lennard-Jones plugin is missing, so
+      # the step fails unless both pass.
+      - name: Run mdrun tests on one, two and four ranks
+        if: matrix.mpi == 'thread'
+        run: |
+          set -o pipefail
+          for ranks in 1 2 4; do
+            if [ "$ranks" = 1 ]; then filter='*MatchesAnalyticLennardJones*'; else filter='*MatchesOneRankRun*'; fi
+            echo "::group::mdrun-metatomic-test on $ranks ranks"
+            build/bin/mdrun-metatomic-test -ntmpi "$ranks" --gtest_filter="$filter" 2>&1 | tee mdrun-metatomic-test.log
+            echo "::endgroup::"
+            if ! grep -q '^\[  PASSED  \] 2 tests\.$' mdrun-metatomic-test.log; then
+              echo "::error::mdrun-metatomic-test did not pass 2 tests on $ranks ranks"
+              exit 1
+            fi
+          done
 
       - name: Test CMake discovery and reconfiguration
         run: python3 gromacs/admin/ci-scripts/metatomic-cmake-smoke.py
