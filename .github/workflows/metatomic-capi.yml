@@ -148,7 +148,7 @@ jobs:
         run: |
           ccache -z
           cmake --build build --target gmx mta_applied_forces-mpi-test ${TESTS:-$GMX_TESTS} \
-            ${{ matrix.mpi == 'thread' && 'mdrun-metatomic-test' || '' }}
+            mdrun-metatomic-test
           ccache -s
 
       - name: Run unit tests
@@ -170,21 +170,30 @@ jobs:
             build/bin/mta_applied_forces-mpi-test -ntmpi 2
           fi
 
-      # The one-rank reference of the multi-rank comparison runs in the test
-      # process, which needs thread-MPI. Each rank count runs only the two tests
-      # that apply to it; they skip when the Lennard-Jones plugin is missing, so
-      # the step fails unless both pass.
+      # The analytic comparison runs on every rank count, with both MPI flavours. The
+      # one-rank reference of the multi-rank comparison runs in the test process, which
+      # needs thread-MPI, so with library MPI only the analytic comparison runs. The tests
+      # skip when the Lennard-Jones plugin is missing, so the step fails unless the
+      # expected number pass.
       - name: Run mdrun tests on one, two and four ranks
-        if: matrix.mpi == 'thread'
         run: |
           set -o pipefail
           for ranks in 1 2 4; do
-            if [ "$ranks" = 1 ]; then filter='*MatchesAnalyticLennardJones*'; else filter='*MatchesOneRankRun*'; fi
+            if [ "${{ matrix.mpi }}" = library ]; then
+              run="mpirun --oversubscribe -np $ranks build/bin/mdrun-metatomic-test"
+              filter='*MatchesAnalyticLennardJones*'; expected=3
+            elif [ "$ranks" = 1 ]; then
+              run="build/bin/mdrun-metatomic-test -ntmpi 1"
+              filter='*MatchesAnalyticLennardJones*'; expected=3
+            else
+              run="build/bin/mdrun-metatomic-test -ntmpi $ranks"
+              filter='*'; expected=6
+            fi
             echo "::group::mdrun-metatomic-test on $ranks ranks"
-            build/bin/mdrun-metatomic-test -ntmpi "$ranks" --gtest_filter="$filter" 2>&1 | tee mdrun-metatomic-test.log
+            $run --gtest_color=no --gtest_filter="$filter" 2>&1 | tee mdrun-metatomic-test.log
             echo "::endgroup::"
-            if ! grep -q '^\[  PASSED  \] 2 tests\.$' mdrun-metatomic-test.log; then
-              echo "::error::mdrun-metatomic-test did not pass 2 tests on $ranks ranks"
+            if ! grep -q "^\[  PASSED  \] $expected tests\.$" mdrun-metatomic-test.log; then
+              echo "::error::mdrun-metatomic-test did not pass $expected tests on $ranks ranks"
               exit 1
             fi
           done

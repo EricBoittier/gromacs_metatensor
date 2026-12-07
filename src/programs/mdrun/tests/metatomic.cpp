@@ -59,6 +59,7 @@
 #include "gromacs/topology/ifunc.h"
 #include "gromacs/trajectory/energyframe.h"
 #include "gromacs/utility/arrayref.h"
+#include "gromacs/utility/basenetwork.h"
 #include "gromacs/utility/basedefinitions.h"
 #include "gromacs/utility/stringutil.h"
 #include "gromacs/utility/vectypes.h"
@@ -120,6 +121,24 @@ struct ArgonCase
     double rlist;
     //! Box vectors as rows, for the generated case, in nm.
     std::optional<std::array<std::array<double, 3>, 3>> skewedBox;
+    //! The case of the simulation database, when there is no skewed box.
+    std::string database = "argon12";
+    //! Number of atoms of the database case.
+    int numAtoms = 12;
+    //! Steps between pair searches, and so between repartitions with domain decomposition.
+    int nstlist = 1;
+    //! Number of MD steps.
+    int nsteps = 4;
+    //! Time step, in ps.
+    double dt = 0.001;
+    //! Steps between the frames of energies, positions and forces.
+    int nstout = 1;
+    /*! \brief Whether pairs may come within c_nearCutoff of the cutoff.
+     *
+     * In a liquid some always do. Otherwise none should, so that the comparison of
+     * every force with the analytic one does not depend on rounding.
+     */
+    bool pairsNearCutoff = false;
 };
 
 void PrintTo(const ArgonCase& argon, std::ostream* os)
@@ -197,7 +216,16 @@ struct AnalyticLennardJones
     int               numPairs        = 0;
     double            cutoffClearance = HUGE_VAL; //!< smallest |r - cutoff| over all pairs, in nm
     std::vector<RVec> forces;
+    //! Whether an atom is in a pair within c_nearCutoff of the cutoff
+    std::vector<bool> nearCutoff;
 };
+
+/*! \brief Distance to the cutoff within which rounding may put a pair on either side, in nm.
+ *
+ * The force of the shifted potential jumps by about 0.07 kJ/mol/nm at the cutoff, more
+ * than the analytic tolerance, so the forces on the atoms of such pairs are not compared.
+ */
+constexpr double c_nearCutoff = 1e-4;
 
 /*! \brief Lennard-Jones energy and forces, shifted to zero at \p cutoff.
  *
@@ -215,6 +243,7 @@ AnalyticLennardJones analyticLennardJones(ArrayRef<const RVec> positions, const 
     const int            numAtoms = gmx::ssize(positions);
     std::vector<DVec>    forces(numAtoms, DVec(0.0, 0.0, 0.0));
     AnalyticLennardJones result;
+    result.nearCutoff.assign(numAtoms, false);
 
     for (int i = 0; i < numAtoms; ++i)
     {
@@ -223,7 +252,13 @@ AnalyticLennardJones analyticLennardJones(ArrayRef<const RVec> positions, const 
             rvec dx;
             pbc_dx(&pbc, positions[j].as_vec(), positions[i].as_vec(), dx);
             const double r2 = dx[XX] * dx[XX] + dx[YY] * dx[YY] + dx[ZZ] * dx[ZZ];
-            result.cutoffClearance = std::min(result.cutoffClearance, std::abs(std::sqrt(r2) - cutoff));
+            const double clearance = std::abs(std::sqrt(r2) - cutoff);
+            result.cutoffClearance = std::min(result.cutoffClearance, clearance);
+            if (clearance < c_nearCutoff)
+            {
+                result.nearCutoff[i] = true;
+                result.nearCutoff[j] = true;
+            }
             // the model leaves out pairs at the cutoff
             if (r2 >= cutoff * cutoff)
             {
@@ -275,22 +310,22 @@ public:
         }
         else
         {
-            runner_.useGroFromDatabase("argon12");
-            numAtoms = 12;
+            runner_.useGroFromDatabase(argon.database.c_str());
+            numAtoms = argon.numAtoms;
         }
         runner_.topFileName_ = fileManager_.getTemporaryFilePath("argon.top").string();
         std::ofstream(runner_.topFileName_) << argonTopology(numAtoms);
 
         auto mdp                       = prepareMdpFieldValues("argon12", "md", "no", "no");
-        mdp["nsteps"]                  = "4";
-        mdp["dt"]                      = "0.001";
-        mdp["nstenergy"]               = "1";
+        mdp["nsteps"]                  = std::to_string(argon.nsteps);
+        mdp["dt"]                      = formatString("%g", argon.dt);
+        mdp["nstenergy"]               = std::to_string(argon.nstout);
         mdp["nstcalcenergy"]           = "1";
-        mdp["nstxout"]                 = "1";
+        mdp["nstxout"]                 = std::to_string(argon.nstout);
         mdp["nstvout"]                 = "0";
-        mdp["nstfout"]                 = "1";
-        mdp["nstlist"]                 = "1";
-        mdp["comm-mode"]               = "None";
+        mdp["nstfout"]                 = std::to_string(argon.nstout);
+        mdp["nstlist"]                 = std::to_string(argon.nstlist);
+        mdp["comm-mode"]               = "Linear";
         mdp["constraints"]             = "none";
         mdp["coulombtype"]             = "Cut-off";
         mdp["rcoulomb"]                = formatString("%g", argon.cutoff);
@@ -373,17 +408,34 @@ public:
     }
 };
 
+//! The domain decomposition grid of \p numRanks ranks: split along x, then y, then z.
+std::optional<std::array<int, 3>> ddGridOf(int numRanks)
+{
+    if (numRanks == 1)
+    {
+        return std::nullopt;
+    }
+    return std::array<int, 3>{ 2, numRanks >= 4 ? 2 : 1, numRanks / 4 >= 2 ? 2 : 1 };
+}
+
+/* On every number of ranks, with thread-MPI and with library MPI, where all ranks run
+ * mdrun together and the main rank reads what it wrote.
+ */
 TEST_P(MetatomicForceProviderTest, MatchesAnalyticLennardJones)
 {
-    if (getNumberOfTestMpiRanks() != 1)
-    {
-        GTEST_SKIP() << "The analytic comparison runs on one rank; this test has "
-                     << getNumberOfTestMpiRanks() << " ranks.";
-    }
+    const int numRanks = getNumberOfTestMpiRanks();
+    const auto ddGrid  = ddGridOf(numRanks);
+    ASSERT_TRUE(!ddGrid.has_value() || numRanks == (*ddGrid)[XX] * (*ddGrid)[YY] * (*ddGrid)[ZZ]);
 
     ASSERT_EQ(0, prepareSimulation());
     setOutputTag("analytic");
-    ASSERT_EQ(0, runMdrun(1, std::nullopt));
+    ASSERT_EQ(0, runMdrun(numRanks, ddGrid));
+#if GMX_LIB_MPI
+    if (gmx_node_rank() != 0)
+    {
+        return;
+    }
+#endif
 
     const std::string metatomicName =
             interaction_function[InteractionFunction::MetatomicPotentialEnergy].longname;
@@ -393,8 +445,10 @@ TEST_P(MetatomicForceProviderTest, MatchesAnalyticLennardJones)
 
     TrajectoryFrameReader trajectory(runner_.fullPrecisionTrajectoryFileName_);
     auto energies  = openEnergyFileToReadTerms(runner_.edrFileName_, { metatomicName, ljName });
-    int  numFrames = 0;
-    int  numPairs  = 0;
+    int  numFrames     = 0;
+    int  numPairs      = 0;
+    int  numNearCutoff = 0;
+    int  numForces     = 0;
     do
     {
         const auto trajectoryFrame = trajectory.frame();
@@ -413,12 +467,21 @@ TEST_P(MetatomicForceProviderTest, MatchesAnalyticLennardJones)
         const auto expected = analyticLennardJones(trajectoryFrame.x(), box, GetParam().cutoff);
         numPairs += expected.numPairs;
         // a pair at the cutoff would make the comparison depend on rounding
-        EXPECT_GT(expected.cutoffClearance, 1e-3);
+        if (!GetParam().pairsNearCutoff)
+        {
+            EXPECT_GT(expected.cutoffClearance, 1e-3);
+        }
         ASSERT_EQ(trajectoryFrame.f().size(), expected.forces.size());
+        numForces += gmx::ssize(expected.forces);
         EXPECT_REAL_EQ_TOL(expected.energy, energyFrame.at(metatomicName), analyticTolerance);
         EXPECT_REAL_EQ_TOL(0.0, energyFrame.at(ljName), absoluteTolerance(1.0e-4));
         for (std::size_t atom = 0; atom < expected.forces.size(); ++atom)
         {
+            if (expected.nearCutoff[atom])
+            {
+                ++numNearCutoff;
+                continue;
+            }
             for (int dim = 0; dim < DIM; ++dim)
             {
                 EXPECT_REAL_EQ_TOL(expected.forces[atom][dim], trajectoryFrame.f()[atom][dim], analyticTolerance)
@@ -435,7 +498,9 @@ TEST_P(MetatomicForceProviderTest, MatchesAnalyticLennardJones)
             break;
         }
     } while (true);
-    EXPECT_EQ(5, numFrames);
+    EXPECT_EQ(GetParam().nsteps / GetParam().nstout + 1, numFrames);
+    // most forces are compared: in the liquid about 4 % of the atoms are near the cutoff
+    EXPECT_LE(10 * numNearCutoff, numForces);
     EXPECT_GT(numPairs, 0);
 }
 
@@ -457,9 +522,8 @@ TEST_P(MetatomicForceProviderTest, MatchesOneRankRun)
     const std::string referenceEdr = runner_.edrFileName_;
     const std::string referenceTrr = runner_.fullPrecisionTrajectoryFileName_;
 
-    // the domains are split along x, then y, then z
-    const std::array<int, 3> ddGrid = { 2, numRanks >= 4 ? 2 : 1, numRanks / 4 >= 2 ? 2 : 1 };
-    ASSERT_EQ(numRanks, ddGrid[XX] * ddGrid[YY] * ddGrid[ZZ]);
+    const auto ddGrid = ddGridOf(numRanks);
+    ASSERT_EQ(numRanks, (*ddGrid)[XX] * (*ddGrid)[YY] * (*ddGrid)[ZZ]);
     setOutputTag("parallel");
     ASSERT_EQ(0, runMdrun(numRanks, ddGrid));
 
@@ -483,8 +547,11 @@ TEST_P(MetatomicForceProviderTest, MatchesOneRankRun)
                         TrajectoryComparison(match, tolerances));
 }
 
-// 12 argon atoms far apart in a 6.05 nm cubic box, and 64 atoms in a skewed box, where
-// the lattice shift of a pair differs from its cell shift times the box diagonal.
+// 12 argon atoms far apart in a 6.05 nm cubic box, 64 atoms in a skewed box, where the
+// lattice shift of a pair differs from its cell shift times the box diagonal, and liquid
+// argon, 5832 atoms in the same cubic box. In the liquid, the pairs are searched every
+// 10 steps, so the model gets pairs up to rlist that it filters itself, and with domain
+// decomposition atoms move to other ranks at the repartitions over the 40 steps.
 INSTANTIATE_TEST_SUITE_P(
         Argon,
         MetatomicForceProviderTest,
@@ -493,7 +560,8 @@ INSTANTIATE_TEST_SUITE_P(
                                      0.45,
                                      0.49,
                                      std::array<std::array<double, 3>, 3>{
-                                             { { 2, 0, 0 }, { 0.95, 1.9, 0 }, { 0.95, 0.9, 1.9 } } } }),
+                                             { { 2, 0, 0 }, { 0.95, 1.9, 0 }, { 0.95, 0.9, 1.9 } } } },
+                          ArgonCase{ "Liquid", 0.9, 1.0, std::nullopt, "argon5832", 5832, 10, 40, 0.005, 5, true }),
         [](const ::testing::TestParamInfo<ArgonCase>& info) { return info.param.name; });
 
 } // namespace
