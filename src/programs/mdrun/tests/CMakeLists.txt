@@ -451,7 +451,8 @@ target_link_libraries(${exename} PRIVATE mdrun_test_infrastructure)
 gmx_register_gtest_test(${testname} ${exename} MPI_RANKS 2 INTEGRATION_TEST QUICK_GPU_TEST)
 
 # Runs mdrun with the Lennard-Jones model of metatomic-core on argon, against the
-# analytic energy and forces on one rank, and against one rank on 2, 4 and 8 ranks.
+# analytic energy and forces on every rank count, and with thread-MPI against one rank
+# on 2, 4 and 8 ranks.
 if (GMX_METATOMIC_ACTIVE)
     set(exename "mdrun-metatomic-test")
 
