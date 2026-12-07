@@ -283,6 +283,22 @@ AnalyticLennardJones analyticLennardJones(ArrayRef<const RVec> positions, const 
     return result;
 }
 
+/*! \brief Write \p contents to \p path, on the main rank only with library MPI.
+ *
+ * There grompp runs on the main rank only, and the other ranks would truncate the
+ * file it reads.
+ */
+void writeOnMainRank(const std::string& path, const std::string& contents)
+{
+#if GMX_LIB_MPI
+    if (gmx_node_rank() != 0)
+    {
+        return;
+    }
+#endif
+    std::ofstream(path) << contents;
+}
+
 //! mdrun with the Lennard-Jones model of metatomic-core, on one argon system.
 class MetatomicForceProviderTest : public MdrunTestFixture, public ::testing::WithParamInterface<ArgonCase>
 {
@@ -305,7 +321,7 @@ public:
         if (argon.skewedBox.has_value())
         {
             runner_.groFileName_ = fileManager_.getTemporaryFilePath("skewed.gro").string();
-            std::ofstream(runner_.groFileName_) << skewedArgonGro(argon.skewedBox.value());
+            writeOnMainRank(runner_.groFileName_, skewedArgonGro(argon.skewedBox.value()));
             numAtoms = 64;
         }
         else
@@ -314,7 +330,7 @@ public:
             numAtoms = argon.numAtoms;
         }
         runner_.topFileName_ = fileManager_.getTemporaryFilePath("argon.top").string();
-        std::ofstream(runner_.topFileName_) << argonTopology(numAtoms);
+        writeOnMainRank(runner_.topFileName_, argonTopology(numAtoms));
 
         auto mdp                       = prepareMdpFieldValues("argon12", "md", "no", "no");
         mdp["nsteps"]                  = std::to_string(argon.nsteps);
