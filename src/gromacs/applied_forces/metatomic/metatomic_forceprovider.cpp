@@ -979,9 +979,11 @@ void MetatomicForceProvider::searchEnvironment(const matrix box)
     {
         change = std::max(change, regions[8 * r + 7]);
     }
-    if (change > searchBufferNm_ && !warnedAboutBuffer_)
+    // The buffer is set from the RMS displacement, so the fastest atoms can move further,
+    // as with the plain pairlist on one rank. This is noted once, at the info level.
+    if (change > searchBufferNm_ && !reportedBufferExceeded_)
     {
-        GMX_LOG(logger_.warning)
+        GMX_LOG(logger_.info)
                 .asParagraph()
                 .appendTextFormatted(
                         "Metatomic: between two repartitions, the distance between two atoms "
@@ -990,7 +992,7 @@ void MetatomicForceProvider::searchEnvironment(const matrix box)
                         "that came within its cutoff. Lower nstlist.",
                         change,
                         searchBufferNm_);
-        warnedAboutBuffer_ = true;
+        reportedBufferExceeded_ = true;
     }
 
     // Each rank gets the home atoms that may be within range of its own home atoms, as
@@ -1235,7 +1237,6 @@ void MetatomicForceProvider::calculateForces(const ForceProviderInput& inputs, F
         {
             const auto&   request  = data_->pairLists[requestIndex];
             const bool    full     = request.full_list();
-            const bool    strict   = request.strict();
             const double  cutoff2  = data_->cutoffNm[requestIndex] * data_->cutoffNm[requestIndex];
             const int64_t nHalf    = static_cast<int64_t>(pairlistMta_.size() / 2);
             const int64_t maxPairs = full ? 2 * nHalf : nHalf;
@@ -1269,7 +1270,10 @@ void MetatomicForceProvider::calculateForces(const ForceProviderInput& inputs, F
                     {
                         d[a] = static_cast<double>(positions_[aj][a] - positions_[ai][a] + shift[a]);
                     }
-                    if (strict && d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > cutoff2)
+                    // The lists hold the pairs up to the cutoff plus a buffer. Those beyond
+                    // the cutoff are left out for every request: a strict list is also a
+                    // valid non-strict one, and the model does less work.
+                    if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > cutoff2)
                     {
                         continue;
                     }

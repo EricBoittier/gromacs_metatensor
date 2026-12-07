@@ -201,8 +201,8 @@ private:
     double searchBufferNm_ = 0;
     //! With DD, how much a pair distance may have changed since the last search, in nm.
     double maxChangeSinceSearch_ = 0;
-    //! Whether the warning that the buffer was too short was given.
-    bool warnedAboutBuffer_ = false;
+    //! Whether the note that atoms moved further than the buffer was logged.
+    bool reportedBufferExceeded_ = false;
 
     //! Pairlist in MTA model indices, flat [i0,j0, i1,j1, ...]. Without DD, built from the
     //! GROMACS interacting and excluded pairlists with negated cell shifts; with DD by findPairs

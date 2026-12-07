@@ -78,6 +78,7 @@ namespace
 {
 
 using ::testing::HasSubstr;
+using ::testing::Not;
 
 //! What one evaluation of the force provider gave on this rank.
 struct Evaluation
@@ -318,7 +319,7 @@ public:
         options_.params_.pbcType_ = std::make_unique<PbcType>(PbcType::Xyz);
         if (mpiComm.rank() == 0)
         {
-            builder_.addTargetStream(MDLogger::LogLevel::Warning, &warnings_);
+            builder_.addTargetStream(MDLogger::LogLevel::Info, &log_);
         }
         logger_   = std::make_unique<LoggerOwner>(builder_.build());
         provider_ = std::make_unique<MetatomicForceProvider>(options_, logger_->logger(), mpiComm_);
@@ -354,8 +355,8 @@ public:
         return energy;
     }
 
-    //! The warnings of the main rank
-    std::string warnings() const { return warnings_.toString(); }
+    //! The log of the main rank, at the info level and above
+    std::string log() const { return log_.toString(); }
 
 private:
     std::vector<RVec> homePositions(const std::vector<RVec>& positions) const
@@ -373,7 +374,7 @@ private:
     const MpiComm&                          mpiComm_;
     MetatomicOptions                        options_;
     LocalAtomSetManager                     atomSets_;
-    StringOutputStream                      warnings_;
+    StringOutputStream                      log_;
     LoggerBuilder                           builder_;
     std::unique_ptr<LoggerOwner>            logger_;
     std::unique_ptr<MetatomicForceProvider> provider_;
@@ -404,13 +405,13 @@ TEST(MetatomicForceProviderMpi, MovesTheEnvironmentBetweenRepartitions)
     EXPECT_REAL_EQ_TOL(twoAtomEnergy(1.05), steps.energy(searched), tolerance);
     const std::vector<RVec> moved = { RVec(0.5, 0.5, 0.5), RVec(1.45, 0.5, 0.5) };
     EXPECT_REAL_EQ_TOL(twoAtomEnergy(0.95), steps.energy(moved), tolerance);
-    EXPECT_EQ("", steps.warnings());
+    EXPECT_THAT(steps.log(), Not(HasSubstr("changed by up to")));
 }
 
 /* An atom 1.5 nm from the other one is not in its environment. When it comes within
- * range without a repartition, the model misses it, and the next repartition warns.
+ * range without a repartition, the model misses it, and the next repartition notes it.
  */
-TEST(MetatomicForceProviderMpi, WarnsWhenAtomsMoveFurtherThanTheBuffer)
+TEST(MetatomicForceProviderMpi, NotesWhenAtomsMoveFurtherThanTheBuffer)
 {
     GMX_MPI_TEST(RequireRankCount<2>);
     ASSERT_TRUE(registerRecorderPlugin());
@@ -425,13 +426,13 @@ TEST(MetatomicForceProviderMpi, WarnsWhenAtomsMoveFurtherThanTheBuffer)
     EXPECT_REAL_EQ_TOL(2 * RecorderModel::c_atomEnergy, steps.energy(apart), tolerance);
     const std::vector<RVec> close = { RVec(0.5, 0.5, 0.5), RVec(1.4, 0.5, 0.5) };
     EXPECT_REAL_EQ_TOL(2 * RecorderModel::c_atomEnergy, steps.energy(close), tolerance);
-    EXPECT_EQ("", steps.warnings());
+    EXPECT_THAT(steps.log(), Not(HasSubstr("changed by up to")));
 
     steps.redistribute(close, homeAtoms);
     EXPECT_REAL_EQ_TOL(twoAtomEnergy(0.9), steps.energy(close), tolerance);
     if (mpiComm.rank() == 0)
     {
-        EXPECT_THAT(steps.warnings(), HasSubstr("changed by up to 1.200 nm"));
+        EXPECT_THAT(steps.log(), HasSubstr("changed by up to 1.200 nm"));
     }
 }
 
