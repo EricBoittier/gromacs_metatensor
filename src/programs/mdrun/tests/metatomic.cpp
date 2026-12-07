@@ -59,8 +59,8 @@
 #include "gromacs/topology/ifunc.h"
 #include "gromacs/trajectory/energyframe.h"
 #include "gromacs/utility/arrayref.h"
-#include "gromacs/utility/basenetwork.h"
 #include "gromacs/utility/basedefinitions.h"
+#include "gromacs/utility/basenetwork.h"
 #include "gromacs/utility/stringutil.h"
 #include "gromacs/utility/vectypes.h"
 
@@ -251,7 +251,7 @@ AnalyticLennardJones analyticLennardJones(ArrayRef<const RVec> positions, const 
         {
             rvec dx;
             pbc_dx(&pbc, positions[j].as_vec(), positions[i].as_vec(), dx);
-            const double r2 = dx[XX] * dx[XX] + dx[YY] * dx[YY] + dx[ZZ] * dx[ZZ];
+            const double r2        = dx[XX] * dx[XX] + dx[YY] * dx[YY] + dx[ZZ] * dx[ZZ];
             const double clearance = std::abs(std::sqrt(r2) - cutoff);
             result.cutoffClearance = std::min(result.cutoffClearance, clearance);
             if (clearance < c_nearCutoff)
@@ -439,8 +439,8 @@ std::optional<std::array<int, 3>> ddGridOf(int numRanks)
  */
 TEST_P(MetatomicForceProviderTest, MatchesAnalyticLennardJones)
 {
-    const int numRanks = getNumberOfTestMpiRanks();
-    const auto ddGrid  = ddGridOf(numRanks);
+    const int  numRanks = getNumberOfTestMpiRanks();
+    const auto ddGrid   = ddGridOf(numRanks);
     ASSERT_TRUE(!ddGrid.has_value() || numRanks == (*ddGrid)[XX] * (*ddGrid)[YY] * (*ddGrid)[ZZ]);
 
     ASSERT_EQ(0, prepareSimulation());
@@ -460,7 +460,7 @@ TEST_P(MetatomicForceProviderTest, MatchesAnalyticLennardJones)
             relativeToleranceAsFloatingPoint(c_analyticMagnitude, c_analyticRelative);
 
     TrajectoryFrameReader trajectory(runner_.fullPrecisionTrajectoryFileName_);
-    auto energies  = openEnergyFileToReadTerms(runner_.edrFileName_, { metatomicName, ljName });
+    auto energies      = openEnergyFileToReadTerms(runner_.edrFileName_, { metatomicName, ljName });
     int  numFrames     = 0;
     int  numPairs      = 0;
     int  numNearCutoff = 0;

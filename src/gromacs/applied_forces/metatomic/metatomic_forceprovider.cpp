@@ -843,8 +843,8 @@ void MetatomicForceProvider::setPairlist(const MDModulesPairlistConstructedSigna
                                        && atomPair.first < gmx::ssize(gmxLocalToMtaIdx_)
                                        && atomPair.second < gmx::ssize(gmxLocalToMtaIdx_),
                                "A pair of the plain pairlist names an atom that is not home");
-            const int32_t idxA                 = gmxLocalToMtaIdx_[atomPair.first];
-            const int32_t idxB                 = gmxLocalToMtaIdx_[atomPair.second];
+            const int32_t idxA = gmxLocalToMtaIdx_[atomPair.first];
+            const int32_t idxB = gmxLocalToMtaIdx_[atomPair.second];
 
             if (idxA != -1 && idxB != -1)
             {
@@ -1019,9 +1019,10 @@ void MetatomicForceProvider::searchEnvironment(const matrix box)
                 sendAtoms_.push_back(i);
                 sendCounts_[r]++;
                 sentIndices.push_back(mtaToGlobalMta_[i]);
-                sentPositions.insert(
-                        sentPositions.end(),
-                        { static_cast<double>(positions_[i][XX]), static_cast<double>(positions_[i][YY]), static_cast<double>(positions_[i][ZZ]) });
+                sentPositions.insert(sentPositions.end(),
+                                     { static_cast<double>(positions_[i][XX]),
+                                       static_cast<double>(positions_[i][YY]),
+                                       static_cast<double>(positions_[i][ZZ]) });
             }
         }
     }
@@ -1060,9 +1061,9 @@ void MetatomicForceProvider::searchEnvironment(const matrix box)
 
     searchPositions_.assign(positions_.begin(), positions_.begin() + numHomeMta_);
     copy_mat(box, searchBox_);
-    searchBufferNm_        = buffer;
-    maxChangeSinceSearch_  = 0;
-    environmentIsCurrent_  = true;
+    searchBufferNm_       = buffer;
+    maxChangeSinceSearch_ = 0;
+    environmentIsCurrent_ = true;
 }
 
 
@@ -1074,18 +1075,20 @@ void MetatomicForceProvider::updateEnvironment(const matrix box)
     double displacement2 = 0;
     for (int32_t i = 0; i < numHomeMta_; i++)
     {
-        displacement2 = std::max(displacement2, static_cast<double>(distance2(positions_[i], searchPositions_[i])));
+        displacement2 = std::max(
+                displacement2, static_cast<double>(distance2(positions_[i], searchPositions_[i])));
     }
-    maxChangeSinceSearch_ = std::max(maxChangeSinceSearch_,
-                                     2 * std::sqrt(displacement2) + boxChange(box, searchBox_));
+    maxChangeSinceSearch_ =
+            std::max(maxChangeSinceSearch_, 2 * std::sqrt(displacement2) + boxChange(box, searchBox_));
 
     std::vector<double> sentPositions;
     sentPositions.reserve(3 * sendAtoms_.size());
     for (const int32_t i : sendAtoms_)
     {
-        sentPositions.insert(
-                sentPositions.end(),
-                { static_cast<double>(positions_[i][XX]), static_cast<double>(positions_[i][YY]), static_cast<double>(positions_[i][ZZ]) });
+        sentPositions.insert(sentPositions.end(),
+                             { static_cast<double>(positions_[i][XX]),
+                               static_cast<double>(positions_[i][YY]),
+                               static_cast<double>(positions_[i][ZZ]) });
     }
     const auto received = exchangeBlocks(mpiComm_, sentPositions, sendCounts_, receivedCounts_, 3);
     for (int32_t e = numHomeMta_; e < numLocalMta_; e++)

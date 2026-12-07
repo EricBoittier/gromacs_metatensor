@@ -332,7 +332,7 @@ public:
     //! Repartition: the home atoms of this rank are \p homeAtoms, at \p positions.
     void redistribute(const std::vector<RVec>& positions, const std::vector<int>& homeAtoms)
     {
-        homeAtoms_ = homeAtoms;
+        homeAtoms_   = homeAtoms;
         const auto x = homePositions(positions);
         provider_->gatherAtomNumbersIndices(MDModulesAtomsRedistributedSignal(
                 c_box, x, {}, {}, std::optional(ArrayRef<const int>(homeAtoms_))));
@@ -341,10 +341,10 @@ public:
     //! The energy of all ranks with the atoms at \p positions.
     double energy(const std::vector<RVec>& positions)
     {
-        auto              x = homePositions(positions);
-        std::vector<RVec> forces(x.size(), RVec(0, 0, 0));
-        ForceWithVirial   forceWithVirial(forces, true);
-        gmx_enerdata_t    enerd(1, nullptr);
+        auto                x = homePositions(positions);
+        std::vector<RVec>   forces(x.size(), RVec(0, 0, 0));
+        ForceWithVirial     forceWithVirial(forces, true);
+        gmx_enerdata_t      enerd(1, nullptr);
         ForceProviderOutput output(&forceWithVirial, &enerd);
         provider_->calculateForces(
                 ForceProviderInput(x, static_cast<int>(x.size()), {}, {}, 0.0, 0, c_box, mpiComm_, nullptr),
@@ -394,8 +394,8 @@ TEST(MetatomicForceProviderMpi, MovesTheEnvironmentBetweenRepartitions)
 {
     GMX_MPI_TEST(RequireRankCount<2>);
     ASSERT_TRUE(registerRecorderPlugin());
-    const MpiComm mpiComm(MPI_COMM_WORLD);
-    Steps steps(mpiComm, 2, R"(sample_kinds="atom_energy" interaction_range="1")");
+    const MpiComm          mpiComm(MPI_COMM_WORLD);
+    Steps                  steps(mpiComm, 2, R"(sample_kinds="atom_energy" interaction_range="1")");
     const std::vector<int> homeAtoms = { mpiComm.rank() };
 
     const std::vector<RVec> searched = { RVec(0.5, 0.5, 0.5), RVec(1.55, 0.5, 0.5) };
@@ -414,8 +414,8 @@ TEST(MetatomicForceProviderMpi, WarnsWhenAtomsMoveFurtherThanTheBuffer)
 {
     GMX_MPI_TEST(RequireRankCount<2>);
     ASSERT_TRUE(registerRecorderPlugin());
-    const MpiComm mpiComm(MPI_COMM_WORLD);
-    Steps steps(mpiComm, 2, R"(sample_kinds="atom_energy" interaction_range="1")");
+    const MpiComm          mpiComm(MPI_COMM_WORLD);
+    Steps                  steps(mpiComm, 2, R"(sample_kinds="atom_energy" interaction_range="1")");
     const std::vector<int> homeAtoms = { mpiComm.rank() };
 
     const std::vector<RVec> apart = { RVec(0.5, 0.5, 0.5), RVec(2.0, 0.5, 0.5) };

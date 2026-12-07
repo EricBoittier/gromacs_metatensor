@@ -484,9 +484,9 @@ TEST_F(MetatomicForceProviderTest, AppliesNonConservativeForcesAndStress)
         {
             for (size_t b = 0; b < 3; ++b)
             {
-                const double virial = computeVirial
-                                              ? 0.5 * volume * stressFactor * 2 * RecorderModel::ncStress(a, b)
-                                              : 0.0;
+                const double virial =
+                        computeVirial ? 0.5 * volume * stressFactor * 2 * RecorderModel::ncStress(a, b)
+                                      : 0.0;
                 EXPECT_NEAR(virial, virial_[a][b], c_tolerance * std::abs(virial) + 1e-12)
                         << "virial " << a << ", " << b << " with computeVirial " << computeVirial;
             }
