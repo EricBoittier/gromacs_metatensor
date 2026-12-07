@@ -478,13 +478,15 @@ TEST_F(MetatomicForceProviderTest, AppliesNonConservativeForcesAndStress)
                         << "atom " << atom << ", dimension " << d;
             }
         }
-        // the virial is half the stress times the volume, zero when not asked for
+        // the virial is half the stress of the two atoms times the volume, zero when not
+        // asked for
         for (size_t a = 0; a < 3; ++a)
         {
             for (size_t b = 0; b < 3; ++b)
             {
-                const double virial =
-                        computeVirial ? 0.5 * volume * stressFactor * RecorderModel::ncStress(a, b) : 0.0;
+                const double virial = computeVirial
+                                              ? 0.5 * volume * stressFactor * 2 * RecorderModel::ncStress(a, b)
+                                              : 0.0;
                 EXPECT_NEAR(virial, virial_[a][b], c_tolerance * std::abs(virial) + 1e-12)
                         << "virial " << a << ", " << b << " with computeVirial " << computeVirial;
             }

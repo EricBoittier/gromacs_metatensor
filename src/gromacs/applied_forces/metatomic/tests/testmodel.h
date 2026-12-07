@@ -62,8 +62,10 @@ namespace gmx::test
  * It reads no pairs, can request a charge input that GROMACS does not provide or leave
  * out the strain gradient, and counts the evaluations that ask it for the strain gradient.
  * It can also declare the non-conservative force and, unless it leaves out the strain
- * gradient, stress, with the values of ncForce() and ncStress(), and a per-atom energy
- * uncertainty of (atom + 1) times a given value. SampleKinds sets the sample kinds it
+ * gradient, stress, with the values of ncForce() and ncStress() for each selected atom,
+ * and a per-atom energy uncertainty of (atom + 1) times a given value. Like a model that
+ * keeps to the metatomic contract, it gives the per-atom outputs for the selected atoms
+ * only, and the stress of the selected atoms. SampleKinds sets the sample kinds it
  * declares its outputs with, and \p interactionRange the range it declares, in nm.
  */
 class RecorderModel final : public metatomic::BaseModel
@@ -102,7 +104,7 @@ public:
     {
         return (d == 1 ? -1.0 : 1.0) * (atom + 1) * (d + 2);
     }
-    //! Element (\p a, \p b) of the non-conservative stress, in c_ncStressUnit.
+    //! Element (\p a, \p b) of the non-conservative stress of one atom, in c_ncStressUnit.
     static double                ncStress(size_t a, size_t b) { return 0.01 * (3 * a + b + 1); }
     static constexpr const char* c_ncForceUnit  = "eV/Angstrom";
     static constexpr const char* c_ncStressUnit = "eV/Angstrom^3";
@@ -208,15 +210,16 @@ public:
             }
             else if (name == "non_conservative_force")
             {
-                outputs.push_back(perAtom(systems.at(0).size(), name, 3, ncForce));
+                outputs.push_back(perAtom(systems.at(0).size(), selectedAtoms, name, 3, ncForce));
             }
             else if (name == "non_conservative_stress")
             {
-                outputs.push_back(stress());
+                outputs.push_back(stress(numSelected(systems.at(0).size(), selectedAtoms)));
             }
             else if (name == "energy_uncertainty")
             {
                 outputs.push_back(perAtom(systems.at(0).size(),
+                                          selectedAtoms,
                                           "energy",
                                           1,
                                           [this](size_t atom, size_t /*d*/)
@@ -392,42 +395,72 @@ private:
         return single(std::move(block));
     }
 
-    //! Per-atom values of \p f(atom, d), with \p nComponents xyz components if it is 3.
+    //! Whether \p atom is among \p selectedAtoms, or there is no selection.
+    static bool isSelected(size_t atom, const std::optional<metatensor::Labels>& selectedAtoms)
+    {
+        return !selectedAtoms.has_value()
+               || selectedAtoms->position({ 0, static_cast<int32_t>(atom) }).has_value();
+    }
+
+    //! Number of the \p nAtoms atoms that are selected.
+    static size_t numSelected(size_t nAtoms, const std::optional<metatensor::Labels>& selectedAtoms)
+    {
+        size_t count = 0;
+        for (size_t atom = 0; atom < nAtoms; ++atom)
+        {
+            count += isSelected(atom, selectedAtoms) ? 1 : 0;
+        }
+        return count;
+    }
+
+    /*! \brief Values of \p f(atom, d) for the selected atoms, with \p nComponents xyz
+     * components if it is 3.
+     */
     template<typename F>
-    static metatensor::TensorMap perAtom(size_t nAtoms, const std::string& property, size_t nComponents, F f)
+    static metatensor::TensorMap perAtom(size_t                                   nAtoms,
+                                         const std::optional<metatensor::Labels>& selectedAtoms,
+                                         const std::string&                       property,
+                                         size_t                                   nComponents,
+                                         F                                        f)
     {
         std::vector<int32_t> samples;
         std::vector<double>  values;
         for (size_t atom = 0; atom < nAtoms; ++atom)
         {
+            if (!isSelected(atom, selectedAtoms))
+            {
+                continue;
+            }
             samples.insert(samples.end(), { 0, static_cast<int32_t>(atom) });
             for (size_t d = 0; d < nComponents; ++d)
             {
                 values.push_back(f(atom, d));
             }
         }
+        const size_t                    nRows = samples.size() / 2;
         std::vector<metatensor::Labels> components;
-        std::vector<uintptr_t>          shape{ nAtoms, 1 };
+        std::vector<uintptr_t>          shape{ nRows, 1 };
         if (nComponents == 3)
         {
             components.push_back(metatensor::Labels({ "xyz" }, { { 0 }, { 1 }, { 2 } }));
-            shape = { nAtoms, 3, 1 };
+            shape = { nRows, 3, 1 };
         }
         return single(metatensor::TensorBlock(
                 std::make_unique<metatensor::SimpleDataArray<double>>(shape, std::move(values)),
-                metatensor::Labels({ "system", "atom" }, samples.data(), nAtoms),
+                metatensor::Labels({ "system", "atom" }, nRows == 0 ? nullptr : samples.data(), nRows),
                 components,
                 metatensor::Labels({ property }, { { 0 } })));
     }
 
-    static metatensor::TensorMap stress()
+    //! The stress of \p nSelected atoms, ncStress() for each.
+    static metatensor::TensorMap stress(size_t nSelected)
     {
         std::vector<double> values;
         for (size_t a = 0; a < 3; ++a)
         {
             for (size_t b = 0; b < 3; ++b)
             {
-                values.push_back(ncStress(a, b));
+                values.push_back(static_cast<double>(nSelected) * ncStress(a, b));
             }
         }
         return single(metatensor::TensorBlock(

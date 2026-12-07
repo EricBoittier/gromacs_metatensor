@@ -95,12 +95,14 @@ struct Evaluation
 /*! \brief Evaluate the recorder model once on the argon atoms at \p positions.
  *
  * \p homeAtoms are the global indices of the atoms on this rank, \p modelOptions the
- * options of the recorder model, and the uncertainty threshold is 10 kJ/mol.
+ * options of the recorder model, and the uncertainty threshold is 10 kJ/mol. With
+ * \p nonConservative the forces and the virial are the non-conservative outputs.
  */
 Evaluation evaluate(const MpiComm&           mpiComm,
                     const std::vector<RVec>& positions,
                     const std::vector<int>&  homeAtoms,
-                    const std::string&       modelOptions)
+                    const std::string&       modelOptions,
+                    bool                     nonConservative = false)
 {
     const int           numAtoms = static_cast<int>(positions.size());
     MetatomicOptions    options;
@@ -116,6 +118,7 @@ Evaluation evaluate(const MpiComm&           mpiComm,
     options.params_.modelOptions         = modelOptions;
     options.params_.uncertaintyThreshold = "10";
     options.params_.checkConsistency     = true;
+    options.params_.nonConservative      = nonConservative;
     options.params_.numAtoms_            = numAtoms;
     options.params_.mtaAtoms_            = std::make_unique<LocalAtomSet>(
             atomSets.add(ArrayRef<const Index>(options.params_.mtaIndices_)));
@@ -233,6 +236,58 @@ TEST(MetatomicForceProviderMpi, SumsTheEnergyPerAtomOverRanks)
         for (int b = 0; b < DIM; ++b)
         {
             EXPECT_REAL_EQ_TOL(reference.virial[a][b], virial[a][b], relativeToleranceAsFloatingPoint(10, 1e-6))
+                    << "virial " << a << ", " << b;
+        }
+    }
+}
+
+/* The non-conservative force of a home atom comes from its own rank, and the stress of
+ * each rank is that of its home atoms: summed over the ranks, the virial is that of one
+ * rank. A model that gave the stress of all the atoms it sees would count it once per rank.
+ */
+TEST(MetatomicForceProviderMpi, SumsTheNonConservativeStressOverRanks)
+{
+    GMX_MPI_TEST(RequireRankCount<2>);
+    ASSERT_TRUE(registerRecorderPlugin());
+    const MpiComm mpiComm(MPI_COMM_WORLD);
+    // within 2 nm of each other, so that every rank sees all atoms
+    const std::vector<RVec> positions = {
+        RVec(0.5, 0.5, 0.5), RVec(0.9, 0.6, 0.5), RVec(1.6, 0.7, 0.6), RVec(2.1, 0.5, 0.4)
+    };
+    const std::string modelOptions = R"(non_conservative="" interaction_range="2")";
+
+    const auto reference =
+            evaluate(MpiComm(MpiComm::SingleRank{}), positions, { 0, 1, 2, 3 }, modelOptions, true);
+    const std::vector<int> homeAtoms =
+            mpiComm.rank() == 0 ? std::vector<int>{ 0, 1 } : std::vector<int>{ 2, 3 };
+    const auto parallel = evaluate(mpiComm, positions, homeAtoms, modelOptions, true);
+
+    // the home atoms of a rank come first in the system it gives the model, in order
+    const double forceFactor =
+            metatomic::unit_conversion_factor(RecorderModel::c_ncForceUnit, "kJ/mol/nm");
+    for (size_t k = 0; k < homeAtoms.size(); ++k)
+    {
+        for (int d = 0; d < DIM; ++d)
+        {
+            const double force = forceFactor * RecorderModel::ncForce(k, d);
+            EXPECT_REAL_EQ_TOL(force, parallel.forces[k][d], relativeToleranceAsFloatingPoint(force, 1e-6))
+                    << "atom " << homeAtoms[k] << ", dimension " << d;
+        }
+    }
+    const double stressFactor =
+            metatomic::unit_conversion_factor(RecorderModel::c_ncStressUnit, "kJ/mol/nm^3");
+    matrix virial;
+    copy_mat(parallel.virial, virial);
+    mpiComm.sumReduce(DIM * DIM, virial[0]);
+    for (int a = 0; a < DIM; ++a)
+    {
+        for (int b = 0; b < DIM; ++b)
+        {
+            // half the stress of the four atoms times the volume of the 3 nm box
+            const double expected = 0.5 * 27 * stressFactor * 4 * RecorderModel::ncStress(a, b);
+            EXPECT_REAL_EQ_TOL(expected, reference.virial[a][b], relativeToleranceAsFloatingPoint(expected, 1e-6))
+                    << "one-rank virial " << a << ", " << b;
+            EXPECT_REAL_EQ_TOL(expected, virial[a][b], relativeToleranceAsFloatingPoint(expected, 1e-6))
                     << "virial " << a << ", " << b;
         }
     }
