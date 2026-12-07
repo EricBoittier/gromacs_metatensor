@@ -301,6 +301,10 @@ struct MetatomicData
     double maxCutoffNm = 0.0;
     //! With domain decomposition, the atoms within this distance of the home atoms, in nm.
     double environmentRangeNm = 0.0;
+    /*! \brief With domain decomposition, how much further the environment and the pairs
+     * reach when they are searched, for the motion until the next search, in nm.
+     */
+    double environmentBufferNm = 0.1;
 
     //! Outputs passed to execute_model, in request order, without the virial.
     std::vector<metatomic::Quantity> requested;
@@ -639,15 +643,25 @@ real MetatomicForceProvider::plainPairlistRange(const PlainPairlistRanges& range
                                     "using multiple MPI domains is not supported."));
     }
 
+    // Twice the RMS displacement over a pairlist lifetime, as
+    // PlainPairlistRanges::rmsdDistance() recommends, and at least 0.1 nm for fast ML
+    // hydrogens.
+    const std::optional<real> rmsd   = ranges.rmsdDistance();
+    const double              buffer = std::max(2 * static_cast<double>(rmsd.value_or(0.0)), 0.1);
+
     if (mpiComm_.isParallel())
     {
-        // With domain decomposition, the force provider finds the pairs itself.
+        // With domain decomposition, the force provider finds the environment and the
+        // pairs itself, at each repartition, with the same buffer.
+        data_->environmentBufferNm = buffer;
         GMX_LOG(logger_.info)
                 .asParagraph()
                 .appendTextFormatted(
                         "Metatomic: with domain decomposition, each rank runs the model on its "
-                        "home atoms and the atoms within %.3f nm of them",
-                        data_->environmentRangeNm);
+                        "home atoms and the atoms within %.3f nm of them, searched with a "
+                        "%.3f nm buffer at each repartition",
+                        data_->environmentRangeNm,
+                        buffer);
         return 0.0;
     }
 
@@ -663,12 +677,8 @@ real MetatomicForceProvider::plainPairlistRange(const PlainPairlistRanges& range
     }
 
     // GROMACS builds the plain pairlist on search steps only, at the requested range, and
-    // leaves the buffer for the motion until the next search to the requester. Twice the
-    // RMS displacement over a pairlist lifetime, as PlainPairlistRanges::rmsdDistance()
-    // recommends, and at least 0.1 nm for fast ML hydrogens. The normal pairlist holds no
-    // pairs beyond rlist, so the buffer ends there.
-    const std::optional<real> rmsd   = ranges.rmsdDistance();
-    const double              buffer = std::max(2 * static_cast<double>(rmsd.value_or(0.0)), 0.1);
+    // leaves the buffer for the motion until the next search to the requester. The normal
+    // pairlist holds no pairs beyond rlist, so the buffer ends there.
     // rounded to the precision of rlist, so that rlist set to the cutoff, or to the cutoff
     // plus the buffer, is enough
     const real cutoff = static_cast<real>(pairCutoff);
@@ -722,7 +732,8 @@ real MetatomicForceProvider::plainPairlistRange(const PlainPairlistRanges& range
  *  - mtaToGlobalMta_: model index -> global MTA index (for the force exchange)
  *  - atomNumbers_: atomic numbers for the model input
  * and, without domain decomposition, gmxLocalToMtaIdx_ to read the GROMACS pairlist.
- * The other atoms of a rank's environment are added at each step by gatherEnvironment().
+ * The other atoms of a rank's environment are added by searchEnvironment() at the next
+ * evaluation.
  */
 void MetatomicForceProvider::gatherAtomNumbersIndices(const MDModulesAtomsRedistributedSignal& signal)
 {
@@ -758,6 +769,8 @@ void MetatomicForceProvider::gatherAtomNumbersIndices(const MDModulesAtomsRedist
         }
         numHomeMta_  = static_cast<int32_t>(mtaToGmxLocal_.size());
         numLocalMta_ = numHomeMta_;
+        // the environment is searched again at the next evaluation
+        environmentIsCurrent_ = false;
     }
     else
     {
@@ -790,7 +803,7 @@ void MetatomicForceProvider::gatherAtomNumbersIndices(const MDModulesAtomsRedist
 void MetatomicForceProvider::gatherAtomPositions(ArrayRef<const RVec> pos)
 {
     positions_.resize(numLocalMta_);
-    for (int32_t i = 0; i < numLocalMta_; i++)
+    for (int32_t i = 0; i < numHomeMta_; i++)
     {
         positions_[i] = pos[mtaToGmxLocal_[i]];
     }
@@ -851,12 +864,14 @@ void MetatomicForceProvider::setPairlist(const MDModulesPairlistConstructedSigna
  *
  * \p receivedCounts[r] blocks come from rank r, in rank order in the result.
  */
-static std::vector<double> exchangeBlocks(const MpiComm&             mpiComm,
-                                          const std::vector<double>& send,
-                                          const std::vector<int>&    counts,
-                                          const std::vector<int>&    receivedCounts,
-                                          int                        width)
+template<typename T>
+static std::vector<T> exchangeBlocks(const MpiComm&          mpiComm,
+                                     const std::vector<T>&   send,
+                                     const std::vector<int>& counts,
+                                     const std::vector<int>& receivedCounts,
+                                     int                     width)
 {
+    static_assert(std::is_same_v<T, double> || std::is_same_v<T, int32_t>);
 #if GMX_MPI
     const int        numRanks = mpiComm.size();
     std::vector<int> sendCounts(numRanks), sendOffsets(numRanks), receiveCounts(numRanks),
@@ -872,17 +887,20 @@ static std::vector<double> exchangeBlocks(const MpiComm&             mpiComm,
         numSent += sendCounts[r];
         numReceived += receiveCounts[r];
     }
+    // thread-MPI has no MPI_INT32_T
+    static_assert(sizeof(int) == sizeof(int32_t));
+    const MPI_Datatype type = std::is_same_v<T, double> ? MPI_DOUBLE : MPI_INT;
     // thread-MPI rejects null buffers, which empty vectors give
-    const double        nothing = 0;
-    std::vector<double> received(numReceived + 1);
+    const T        nothing = 0;
+    std::vector<T> received(numReceived + 1);
     MPI_Alltoallv(send.empty() ? &nothing : send.data(),
                   sendCounts.data(),
                   sendOffsets.data(),
-                  MPI_DOUBLE,
+                  type,
                   received.data(),
                   receiveCounts.data(),
                   receiveOffsets.data(),
-                  MPI_DOUBLE,
+                  type,
                   mpiComm.comm());
     received.pop_back();
     return received;
@@ -897,7 +915,20 @@ static std::vector<double> exchangeBlocks(const MpiComm&             mpiComm,
 #endif
 }
 
-void MetatomicForceProvider::gatherEnvironment(const matrix box)
+//! The largest distance between the rows of \p a and \p b, an upper bound of |(a - b) n| for |n_d| <= 1.
+static double boxChange(const matrix a, const matrix b)
+{
+    double change = 0;
+    for (int d = 0; d < DIM; ++d)
+    {
+        RVec row;
+        rvec_sub(a[d], b[d], row);
+        change += norm(row);
+    }
+    return change;
+}
+
+void MetatomicForceProvider::searchEnvironment(const matrix box)
 {
     const auto&  mtaIndices = options_.params_.mtaIndices_;
     const int    numRanks   = mpiComm_.size();
@@ -906,16 +937,26 @@ void MetatomicForceProvider::gatherEnvironment(const matrix box)
 
     t_pbc pbc;
     set_pbc(&pbc, data_->pbcType, box);
-    if (data_->maxCutoffNm > 0 && data_->pbcType != PbcType::No
-        && square(data_->maxCutoffNm) >= max_cutoff2(data_->pbcType, box))
+    // The pairs are searched up to the cutoff plus the buffer, under the minimum image
+    // convention. A box too small for the buffer gets a shorter one, and the motion check
+    // below says when it was too short.
+    double buffer = data_->environmentBufferNm;
+    if (data_->maxCutoffNm > 0 && data_->pbcType != PbcType::No)
     {
-        GMX_THROW(InconsistentInputError(formatString(
-                "The pair-list cutoff of the metatomic model, %g nm, is too long for the "
-                "minimum image convention in this box.",
-                data_->maxCutoffNm)));
+        const double maxCutoff = std::sqrt(max_cutoff2(data_->pbcType, box));
+        if (data_->maxCutoffNm >= maxCutoff)
+        {
+            GMX_THROW(InconsistentInputError(formatString(
+                    "The pair-list cutoff of the metatomic model, %g nm, is too long for the "
+                    "minimum image convention in this box.",
+                    data_->maxCutoffNm)));
+        }
+        buffer = std::min(buffer, 0.999 * maxCutoff - data_->maxCutoffNm);
     }
 
-    // The region of the home atoms of every rank: a flag and the bounds, 7 numbers per rank.
+    // Per rank, a flag, the bounds of the region of its home atoms, and the largest
+    // distance a pair or the environment of its home atoms may have changed by since the
+    // last search: 8 numbers.
     const LatticeCoordinates  lattice(box, data_->pbc);
     std::vector<LatticePoint> homePoints;
     for (int32_t i = 0; i < numHomeMta_; i++)
@@ -923,44 +964,64 @@ void MetatomicForceProvider::gatherEnvironment(const matrix box)
         homePoints.push_back(lattice(positions_[i]));
     }
     const LatticeRegion own = latticeRegion(homePoints);
-    std::vector<double> regions(7 * numRanks, 0.0);
+    std::vector<double> regions(8 * numRanks, 0.0);
     if (!own.empty())
     {
-        regions[7 * rank] = 1;
-        std::copy(own.lo.begin(), own.lo.end(), regions.begin() + 7 * rank + 1);
-        std::copy(own.hi.begin(), own.hi.end(), regions.begin() + 7 * rank + 4);
+        regions[8 * rank] = 1;
+        std::copy(own.lo.begin(), own.lo.end(), regions.begin() + 8 * rank + 1);
+        std::copy(own.hi.begin(), own.hi.end(), regions.begin() + 8 * rank + 4);
     }
+    regions[8 * rank + 7] = maxChangeSinceSearch_;
     mpiComm_.sumReduce(regions.size(), regions.data());
 
-    // Each rank gets the home atoms that may be within range of its own home atoms, as
-    // (global MTA index, x, y, z).
-    sendAtoms_.clear();
-    sendCounts_.assign(numRanks, 0);
-    std::vector<double> sent;
+    double change = 0;
     for (int r = 0; r < numRanks; ++r)
     {
-        if (r == rank || regions[7 * r] == 0)
+        change = std::max(change, regions[8 * r + 7]);
+    }
+    if (change > searchBufferNm_ && !warnedAboutBuffer_)
+    {
+        GMX_LOG(logger_.warning)
+                .asParagraph()
+                .appendTextFormatted(
+                        "Metatomic: between two repartitions, the distance between two atoms "
+                        "changed by up to %.3f nm, more than the %.3f nm buffer of the "
+                        "environment and pairs of each rank. The model may have missed pairs "
+                        "that came within its cutoff. Lower nstlist.",
+                        change,
+                        searchBufferNm_);
+        warnedAboutBuffer_ = true;
+    }
+
+    // Each rank gets the home atoms that may be within range of its own home atoms, as
+    // their global MTA index and their position.
+    sendAtoms_.clear();
+    sendCounts_.assign(numRanks, 0);
+    std::vector<int32_t> sentIndices;
+    std::vector<double>  sentPositions;
+    for (int r = 0; r < numRanks; ++r)
+    {
+        if (r == rank || regions[8 * r] == 0)
         {
             continue;
         }
         LatticeRegion other;
-        std::copy(regions.begin() + 7 * r + 1, regions.begin() + 7 * r + 4, other.lo.begin());
-        std::copy(regions.begin() + 7 * r + 4, regions.begin() + 7 * r + 7, other.hi.begin());
-        if (!regionsAreNear(other, own, lattice, data_->pbc, range))
+        std::copy(regions.begin() + 8 * r + 1, regions.begin() + 8 * r + 4, other.lo.begin());
+        std::copy(regions.begin() + 8 * r + 4, regions.begin() + 8 * r + 7, other.hi.begin());
+        if (!regionsAreNear(other, own, lattice, data_->pbc, range + buffer))
         {
             continue;
         }
         for (int32_t i = 0; i < numHomeMta_; i++)
         {
-            if (isNearRegion(other, homePoints[i], lattice, data_->pbc, range))
+            if (isNearRegion(other, homePoints[i], lattice, data_->pbc, range + buffer))
             {
                 sendAtoms_.push_back(i);
                 sendCounts_[r]++;
-                sent.insert(sent.end(),
-                            { static_cast<double>(mtaToGlobalMta_[i]),
-                              positions_[i][XX],
-                              positions_[i][YY],
-                              positions_[i][ZZ] });
+                sentIndices.push_back(mtaToGlobalMta_[i]);
+                sentPositions.insert(
+                        sentPositions.end(),
+                        { static_cast<double>(positions_[i][XX]), static_cast<double>(positions_[i][YY]), static_cast<double>(positions_[i][ZZ]) });
             }
         }
     }
@@ -968,21 +1029,26 @@ void MetatomicForceProvider::gatherEnvironment(const matrix box)
 #if GMX_MPI
     MPI_Alltoall(sendCounts_.data(), 1, MPI_INT, receivedCounts_.data(), 1, MPI_INT, mpiComm_.comm());
 #endif
-    const auto received = exchangeBlocks(mpiComm_, sent, sendCounts_, receivedCounts_, 4);
+    const auto receivedIndices = exchangeBlocks(mpiComm_, sentIndices, sendCounts_, receivedCounts_, 1);
+    const auto receivedPositions =
+            exchangeBlocks(mpiComm_, sentPositions, sendCounts_, receivedCounts_, 3);
 
-    // The environment: the received atoms within range of a home atom.
+    // The environment: the received atoms within range and buffer of a home atom.
     std::vector<RVec> candidates;
-    for (size_t q = 0; 4 * q < received.size(); q++)
+    for (size_t q = 0; q < receivedIndices.size(); q++)
     {
-        candidates.emplace_back(static_cast<real>(received[4 * q + 1]),
-                                static_cast<real>(received[4 * q + 2]),
-                                static_cast<real>(received[4 * q + 3]));
+        candidates.emplace_back(static_cast<real>(receivedPositions[3 * q]),
+                                static_cast<real>(receivedPositions[3 * q + 1]),
+                                static_cast<real>(receivedPositions[3 * q + 2]));
     }
+    positions_.resize(numHomeMta_);
+    atomNumbers_.resize(numHomeMta_);
+    mtaToGlobalMta_.resize(numHomeMta_);
     const auto home = ArrayRef<const RVec>(positions_).subArray(0, numHomeMta_);
     environmentSources_.clear();
-    for (const int32_t q : atomsWithinRange(&pbc, home, candidates, range))
+    for (const int32_t q : atomsWithinRange(&pbc, home, candidates, static_cast<real>(range + buffer)))
     {
-        const auto global = static_cast<int32_t>(received[4 * q]);
+        const int32_t global = receivedIndices[q];
         positions_.push_back(candidates[q]);
         atomNumbers_.push_back(options_.params_.atoms_.atom[mtaIndices[global]].atomnumber);
         mtaToGlobalMta_.push_back(global);
@@ -990,7 +1056,45 @@ void MetatomicForceProvider::gatherEnvironment(const matrix box)
     }
     numLocalMta_ = static_cast<int32_t>(positions_.size());
 
-    findPairs(&pbc, box, data_->pbc, positions_, data_->maxCutoffNm, &pairlistMta_, &cellShiftsMta_);
+    findPairs(&pbc, box, data_->pbc, positions_, static_cast<real>(data_->maxCutoffNm + buffer), &pairlistMta_, &cellShiftsMta_);
+
+    searchPositions_.assign(positions_.begin(), positions_.begin() + numHomeMta_);
+    copy_mat(box, searchBox_);
+    searchBufferNm_        = buffer;
+    maxChangeSinceSearch_  = 0;
+    environmentIsCurrent_  = true;
+}
+
+
+void MetatomicForceProvider::updateEnvironment(const matrix box)
+{
+    // How far a pair or the environment may have moved since the search: twice the largest
+    // displacement of a home atom, as both atoms of a pair move, and the change of the box
+    // for the periodic images.
+    double displacement2 = 0;
+    for (int32_t i = 0; i < numHomeMta_; i++)
+    {
+        displacement2 = std::max(displacement2, static_cast<double>(distance2(positions_[i], searchPositions_[i])));
+    }
+    maxChangeSinceSearch_ = std::max(maxChangeSinceSearch_,
+                                     2 * std::sqrt(displacement2) + boxChange(box, searchBox_));
+
+    std::vector<double> sentPositions;
+    sentPositions.reserve(3 * sendAtoms_.size());
+    for (const int32_t i : sendAtoms_)
+    {
+        sentPositions.insert(
+                sentPositions.end(),
+                { static_cast<double>(positions_[i][XX]), static_cast<double>(positions_[i][YY]), static_cast<double>(positions_[i][ZZ]) });
+    }
+    const auto received = exchangeBlocks(mpiComm_, sentPositions, sendCounts_, receivedCounts_, 3);
+    for (int32_t e = numHomeMta_; e < numLocalMta_; e++)
+    {
+        const int32_t q = environmentSources_[e - numHomeMta_];
+        positions_[e]   = RVec(static_cast<real>(received[3 * q]),
+                             static_cast<real>(received[3 * q + 1]),
+                             static_cast<real>(received[3 * q + 2]));
+    }
 }
 
 
@@ -1044,13 +1148,20 @@ void MetatomicForceProvider::calculateForces(const ForceProviderInput& inputs, F
     }
 
     // With domain decomposition, the model sees the home atoms and their environment, and
-    // the pairs among them, all found from the positions of every rank. The rows appended
-    // for the environment are removed after the evaluation, so that gatherAtomPositions on
-    // the next step only sees the rows mtaToGmxLocal_ maps.
+    // the pairs among them. They are searched after each repartition, with a buffer for the
+    // motion until the next one, and in between only the positions of the environment are
+    // exchanged.
     const bool parallel = mpiComm_.isParallel();
     if (parallel)
     {
-        gatherEnvironment(inputs.box_);
+        if (environmentIsCurrent_)
+        {
+            updateEnvironment(inputs.box_);
+        }
+        else
+        {
+            searchEnvironment(inputs.box_);
+        }
     }
 
     double energy = 0.0;
@@ -1354,14 +1465,6 @@ void MetatomicForceProvider::calculateForces(const ForceProviderInput& inputs, F
     else
     {
         returnEnvironmentForces(forces, outputs);
-    }
-
-    if (parallel)
-    {
-        numLocalMta_ = numHomeMta_;
-        positions_.resize(numHomeMta_);
-        atomNumbers_.resize(numHomeMta_);
-        mtaToGlobalMta_.resize(numHomeMta_);
     }
 
     outputs->enerd_.term[InteractionFunction::MetatomicPotentialEnergy] = static_cast<real>(energy);

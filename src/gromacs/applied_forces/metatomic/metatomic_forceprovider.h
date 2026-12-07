@@ -73,12 +73,20 @@ class PlainPairlistRanges;
  * The energy of a home atom depends on the atoms within the interaction range
  * of the model, in every direction, and on the pairs among them (message
  * passing). The DD halo of GROMACS is one-sided and about rlist wide, so the
- * force provider exchanges its own (gatherEnvironment): the ranks share the
- * region of their home MTA atoms (7 numbers each), and each rank sends to the
- * others the home atoms that may be within range of their regions. The receiver
- * keeps the atoms within range of its home atoms, and finds the pairs among all
- * of these itself. The model runs on these atoms and returns the outputs of the
- * home atoms only (`selected_atoms`), so each energy is counted once.
+ * force provider exchanges its own (searchEnvironment): the ranks share the
+ * region of their home MTA atoms, and each rank sends to the others the home
+ * atoms that may be within range of their regions. The receiver keeps the atoms
+ * within range of its home atoms, and finds the pairs among all of these itself.
+ * The model runs on these atoms and returns the outputs of the home atoms only
+ * (`selected_atoms`), so each energy is counted once.
+ *
+ * The search runs after each repartition, so every nstlist steps, with the
+ * buffer of the plain pairlist (twice the RMS displacement over a pairlist
+ * lifetime, at least 0.1 nm) added to the range and to the pair cutoff. On the
+ * other steps only the positions of the environment atoms are exchanged
+ * (updateEnvironment), and the model gets the pairs up to the cutoff plus the
+ * buffer, filtered when it asks for a strict list, as on one rank. The next
+ * search warns when atoms moved further than the buffer.
  *
  * **Forces**: `execute_model` returns the positions gradient (dE/dx) on every
  * atom the model saw (home + environment). The force is its negative.
@@ -127,16 +135,23 @@ private:
     //! Gather atom positions for MTA input (local only, no MPI).
     void gatherAtomPositions(ArrayRef<const RVec> positions);
 
-    /*! \brief Add the environment of the home atoms, and the pairs among all, with DD.
+    /*! \brief Search the environment of the home atoms, and the pairs among all, with DD.
      *
      * Exchanges the home MTA atoms near the regions of the other ranks, appends the
-     * received atoms within the environment range of the home atoms (the caller removes
-     * them after the evaluation), and fills pairlistMta_ and cellShiftsMta_ with the
-     * minimum-image pairs among the home and appended atoms.
+     * received atoms within the environment range and buffer of the home atoms, and
+     * fills pairlistMta_ and cellShiftsMta_ with the minimum-image pairs among the home
+     * and appended atoms up to the cutoff and buffer. Warns if the atoms moved further
+     * than the buffer since the last search.
      *
      * \param[in] box  Current simulation box.
      */
-    void gatherEnvironment(const matrix box);
+    void searchEnvironment(const matrix box);
+
+    /*! \brief Update the positions of the environment atoms, with DD, between searches.
+     *
+     * \param[in] box  Current simulation box.
+     */
+    void updateEnvironment(const matrix box);
 
     /*! \brief Add the forces on the home atoms, with those computed on other ranks, with DD.
      *
@@ -177,9 +192,21 @@ private:
     //! index numHomeMta_ and up) its place among them, for sending its force back.
     std::vector<int>     receivedCounts_;
     std::vector<int32_t> environmentSources_;
+    //! With DD, whether the environment was searched since the last repartition.
+    bool environmentIsCurrent_ = false;
+    //! With DD, the positions of the home atoms and the box at the last search.
+    std::vector<RVec> searchPositions_;
+    matrix            searchBox_ = { { 0 } };
+    //! With DD, the buffer of the last search, in nm.
+    double searchBufferNm_ = 0;
+    //! With DD, how much a pair distance may have changed since the last search, in nm.
+    double maxChangeSinceSearch_ = 0;
+    //! Whether the warning that the buffer was too short was given.
+    bool warnedAboutBuffer_ = false;
 
     //! Pairlist in MTA model indices, flat [i0,j0, i1,j1, ...]. Without DD, built from the
-    //! GROMACS interacting and excluded pairlists with negated cell shifts; with DD by findPairs.
+    //! GROMACS interacting and excluded pairlists with negated cell shifts; with DD by findPairs
+    //! in searchEnvironment.
     std::vector<int32_t> pairlistMta_;
     //! Cell shifts for each pair (metatensor convention: shift applied to second atom).
     std::vector<IVec> cellShiftsMta_;

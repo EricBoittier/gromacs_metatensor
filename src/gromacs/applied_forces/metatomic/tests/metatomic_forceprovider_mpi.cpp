@@ -293,6 +293,148 @@ TEST(MetatomicForceProviderMpi, SumsTheNonConservativeStressOverRanks)
     }
 }
 
+/*! \brief The force provider over several steps, with repartitions only when asked for.
+ *
+ * The atoms are argon in a 3 nm box, evaluated by the recorder model with \p modelOptions.
+ */
+class Steps
+{
+public:
+    Steps(const MpiComm& mpiComm, int numAtoms, const std::string& modelOptions) : mpiComm_(mpiComm)
+    {
+        init_t_atoms(&options_.params_.atoms_, numAtoms, false);
+        for (int atom = 0; atom < numAtoms; ++atom)
+        {
+            options_.params_.atoms_.atom[atom].atomnumber = 18;
+            options_.params_.mtaIndices_.push_back(atom);
+        }
+        options_.params_.active           = true;
+        options_.params_.modelPath_       = "gromacs-test-recorder-model";
+        options_.params_.modelOptions     = modelOptions;
+        options_.params_.checkConsistency = true;
+        options_.params_.numAtoms_        = numAtoms;
+        options_.params_.mtaAtoms_        = std::make_unique<LocalAtomSet>(
+                atomSets_.add(ArrayRef<const Index>(options_.params_.mtaIndices_)));
+        options_.params_.pbcType_ = std::make_unique<PbcType>(PbcType::Xyz);
+        if (mpiComm.rank() == 0)
+        {
+            builder_.addTargetStream(MDLogger::LogLevel::Warning, &warnings_);
+        }
+        logger_   = std::make_unique<LoggerOwner>(builder_.build());
+        provider_ = std::make_unique<MetatomicForceProvider>(options_, logger_->logger(), mpiComm_);
+    }
+    ~Steps()
+    {
+        provider_.reset();
+        done_atom(&options_.params_.atoms_);
+    }
+
+    //! Repartition: the home atoms of this rank are \p homeAtoms, at \p positions.
+    void redistribute(const std::vector<RVec>& positions, const std::vector<int>& homeAtoms)
+    {
+        homeAtoms_ = homeAtoms;
+        const auto x = homePositions(positions);
+        provider_->gatherAtomNumbersIndices(MDModulesAtomsRedistributedSignal(
+                c_box, x, {}, {}, std::optional(ArrayRef<const int>(homeAtoms_))));
+    }
+
+    //! The energy of all ranks with the atoms at \p positions.
+    double energy(const std::vector<RVec>& positions)
+    {
+        auto              x = homePositions(positions);
+        std::vector<RVec> forces(x.size(), RVec(0, 0, 0));
+        ForceWithVirial   forceWithVirial(forces, true);
+        gmx_enerdata_t    enerd(1, nullptr);
+        ForceProviderOutput output(&forceWithVirial, &enerd);
+        provider_->calculateForces(
+                ForceProviderInput(x, static_cast<int>(x.size()), {}, {}, 0.0, 0, c_box, mpiComm_, nullptr),
+                &output);
+        double energy = enerd.term[InteractionFunction::MetatomicPotentialEnergy];
+        mpiComm_.sumReduce(1, &energy);
+        return energy;
+    }
+
+    //! The warnings of the main rank
+    std::string warnings() const { return warnings_.toString(); }
+
+private:
+    std::vector<RVec> homePositions(const std::vector<RVec>& positions) const
+    {
+        std::vector<RVec> x;
+        for (int atom : homeAtoms_)
+        {
+            x.push_back(positions[atom]);
+        }
+        return x;
+    }
+
+    static constexpr matrix c_box = { { 3, 0, 0 }, { 0, 3, 0 }, { 0, 0, 3 } };
+
+    const MpiComm&                          mpiComm_;
+    MetatomicOptions                        options_;
+    LocalAtomSetManager                     atomSets_;
+    StringOutputStream                      warnings_;
+    LoggerBuilder                           builder_;
+    std::unique_ptr<LoggerOwner>            logger_;
+    std::unique_ptr<MetatomicForceProvider> provider_;
+    std::vector<int>                        homeAtoms_;
+};
+
+//! Energy of the recorder model with energies per atom for two atoms \p r apart.
+double twoAtomEnergy(double r)
+{
+    return 2 * (RecorderModel::c_atomEnergy + 0.5 * RecorderModel::c_spring * r * r);
+}
+
+/* The environment is searched at a repartition, with a 0.1 nm buffer beyond the 1 nm
+ * interaction range. An atom 1.05 nm from the other rank's atom is in its environment,
+ * and when it comes to 0.95 nm without a repartition, its new position is used.
+ */
+TEST(MetatomicForceProviderMpi, MovesTheEnvironmentBetweenRepartitions)
+{
+    GMX_MPI_TEST(RequireRankCount<2>);
+    ASSERT_TRUE(registerRecorderPlugin());
+    const MpiComm mpiComm(MPI_COMM_WORLD);
+    Steps steps(mpiComm, 2, R"(sample_kinds="atom_energy" interaction_range="1")");
+    const std::vector<int> homeAtoms = { mpiComm.rank() };
+
+    const std::vector<RVec> searched = { RVec(0.5, 0.5, 0.5), RVec(1.55, 0.5, 0.5) };
+    steps.redistribute(searched, homeAtoms);
+    const auto tolerance = relativeToleranceAsFloatingPoint(10, 1e-6);
+    EXPECT_REAL_EQ_TOL(twoAtomEnergy(1.05), steps.energy(searched), tolerance);
+    const std::vector<RVec> moved = { RVec(0.5, 0.5, 0.5), RVec(1.45, 0.5, 0.5) };
+    EXPECT_REAL_EQ_TOL(twoAtomEnergy(0.95), steps.energy(moved), tolerance);
+    EXPECT_EQ("", steps.warnings());
+}
+
+/* An atom 1.5 nm from the other one is not in its environment. When it comes within
+ * range without a repartition, the model misses it, and the next repartition warns.
+ */
+TEST(MetatomicForceProviderMpi, WarnsWhenAtomsMoveFurtherThanTheBuffer)
+{
+    GMX_MPI_TEST(RequireRankCount<2>);
+    ASSERT_TRUE(registerRecorderPlugin());
+    const MpiComm mpiComm(MPI_COMM_WORLD);
+    Steps steps(mpiComm, 2, R"(sample_kinds="atom_energy" interaction_range="1")");
+    const std::vector<int> homeAtoms = { mpiComm.rank() };
+
+    const std::vector<RVec> apart = { RVec(0.5, 0.5, 0.5), RVec(2.0, 0.5, 0.5) };
+    steps.redistribute(apart, homeAtoms);
+    const auto tolerance = relativeToleranceAsFloatingPoint(10, 1e-6);
+    // each atom alone, without springs
+    EXPECT_REAL_EQ_TOL(2 * RecorderModel::c_atomEnergy, steps.energy(apart), tolerance);
+    const std::vector<RVec> close = { RVec(0.5, 0.5, 0.5), RVec(1.4, 0.5, 0.5) };
+    EXPECT_REAL_EQ_TOL(2 * RecorderModel::c_atomEnergy, steps.energy(close), tolerance);
+    EXPECT_EQ("", steps.warnings());
+
+    steps.redistribute(close, homeAtoms);
+    EXPECT_REAL_EQ_TOL(twoAtomEnergy(0.9), steps.energy(close), tolerance);
+    if (mpiComm.rank() == 0)
+    {
+        EXPECT_THAT(steps.warnings(), HasSubstr("changed by up to 1.200 nm"));
+    }
+}
+
 } // namespace
 } // namespace test
 } // namespace gmx
