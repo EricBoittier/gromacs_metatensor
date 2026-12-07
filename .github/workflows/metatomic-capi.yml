@@ -197,6 +197,12 @@ jobs:
               exit 1
             fi
           done
+          # one rank with domain decomposition ordering reads the pairlist of the home atoms
+          if [ "${{ matrix.mpi }}" = thread ]; then
+            GMX_DD_SINGLE_RANK=1 build/bin/mdrun-metatomic-test -ntmpi 1 --gtest_color=no \
+              --gtest_filter='*MatchesAnalyticLennardJones*' 2>&1 | tee mdrun-metatomic-test.log
+            grep -q '^\[  PASSED  \] 3 tests\.$' mdrun-metatomic-test.log
+          fi
 
       - name: Test CMake discovery and reconfiguration
         run: python3 gromacs/admin/ci-scripts/metatomic-cmake-smoke.py

@@ -813,8 +813,10 @@ void MetatomicForceProvider::setPairlist(const MDModulesPairlistConstructedSigna
     pairlistMta_.clear();
     cellShiftsMta_.clear();
 
-    // Use gmxLocalToMtaIdx_ which maps ALL GROMACS local buffer indices
-    // (including periodic ghost images) to their MTA model index.
+    // This runs on one PP rank only (plainPairlistRange() asks for no plain pairlist with
+    // more ranks). There GROMACS builds no non-local pairlist, so the pairs index home
+    // atoms, which gmxLocalToMtaIdx_ maps, also when the rank uses domain decomposition
+    // ordering. Periodic images are given by the shift, not by other indices.
     //
     // Sign convention: GROMACS shifts atom I (first): d = x[I]+shift - x[J].
     // Metatensor shifts atom J (second): r_ij = x[J]+cell·box - x[I].
@@ -824,6 +826,10 @@ void MetatomicForceProvider::setPairlist(const MDModulesPairlistConstructedSigna
         for (const auto& entry : pairlistEntries)
         {
             const auto& [atomPair, shiftIndex] = entry;
+            GMX_RELEASE_ASSERT(atomPair.first >= 0 && atomPair.second >= 0
+                                       && atomPair.first < gmx::ssize(gmxLocalToMtaIdx_)
+                                       && atomPair.second < gmx::ssize(gmxLocalToMtaIdx_),
+                               "A pair of the plain pairlist names an atom that is not home");
             const int32_t idxA                 = gmxLocalToMtaIdx_[atomPair.first];
             const int32_t idxB                 = gmxLocalToMtaIdx_[atomPair.second];
 
