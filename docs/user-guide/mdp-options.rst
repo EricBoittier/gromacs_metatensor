@@ -3898,12 +3898,11 @@ decomposition, the model finds its pairs itself at every step. This needs a
    topology then keeps every classical angle and dihedral with an atom outside
    :mdp:`metatomic-input-group`, and removes only those among its atoms. With
    false, angles with two or more of its atoms and dihedrals with three or
-   more are removed, as for :mdp:`nnpot-input-group`. With ONIOM, the classical
-   Coulomb interaction between these atoms is also removed at any distance:
-   with Ewald and PME, the reciprocal-space interaction of pairs beyond
-   :mdp:`rcoulomb`; with reaction-field and plain cut-off, the reaction-field
-   term of excluded pairs within :mdp:`rcoulomb`. It goes to the Coulomb (SR)
-   energy term. Every rank evaluates all pairs of these atoms, which suits
+   more are removed, as for :mdp:`nnpot-input-group`. With ONIOM, the atoms
+   keep the exclusions of their force field, and the classical Lennard-Jones
+   and Coulomb interaction of every other pair of these atoms is subtracted at
+   run time, at any distance. It goes to the Coulomb (SR) and LJ (SR)
+   energy terms. Every rank evaluates all pairs of these atoms, which suits
    groups of up to a few thousand atoms. The scheme is described in
    :ref:`metatomic`.
 
@@ -3924,8 +3923,9 @@ decomposition, the model finds its pairs itself at every step. This needs a
    Index groups that divide :mdp:`metatomic-input-group` into sites, for example
    the four hemes of hemoglobin. The model evaluates each site as a system of
    its own, with the pairs within it only, and only the classical interactions
-   within a site are removed; those between sites stay. Each site must lie
-   within one molecule, and atoms of two sites must not be bonded. With link
+   within a site are removed; those between sites stay. Atoms of two sites
+   must not be bonded, and without :mdp:`metatomic-oniom` each site must lie
+   within one molecule. With link
    atoms, a cap belongs to the site of its atom in the input group. Empty, the
    default, makes the input group one site.
 

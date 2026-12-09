@@ -201,6 +201,170 @@ TEST(EmbeddedCoulombCorrection, ForcesAndVirialMatchFiniteDifferences)
     }
 }
 
+constexpr real c_vdwCutoff = 0.7;
+
+//! Two Lennard-Jones types, alternating over the atoms; \p exclusions as in EmbeddedPairInteractions.
+EmbeddedPairInteractions pairInteractions(std::vector<std::vector<int>> exclusions)
+{
+    EmbeddedPairInteractions pairs;
+    for (size_t i = 0; i < exclusions.size(); i++)
+    {
+        pairs.ljTypes.push_back(i % 2);
+    }
+    pairs.exclusions = std::move(exclusions);
+    pairs.numLJTypes = 2;
+    pairs.c6         = { 2.3e-3, 4e-4, 4e-4, 9e-5 };
+    pairs.c12        = { 2.6e-6, 2e-7, 2e-7, 3e-8 };
+    return pairs;
+}
+
+//! PME with a potential shift or reaction-field, and cut-off Lennard-Jones with \p modifier.
+interaction_const_t withLennardJones(bool pme, InteractionModifiers modifier)
+{
+    interaction_const_t ic = pme ? pmeConstants() : reactionFieldConstants();
+    if (pme)
+    {
+        ic.coulomb.modifier   = InteractionModifiers::PotShift;
+        ic.coulomb.ewaldShift = std::erfc(ic.coulomb.ewaldCoeff * c_cutoff) / c_cutoff;
+    }
+    ic.vdw.type           = VanDerWaalsType::Cut;
+    ic.vdw.modifier       = modifier;
+    ic.vdw.cutoff         = c_vdwCutoff;
+    ic.vdw.switchDistance = 0.5;
+    const double d        = c_vdwCutoff - ic.vdw.switchDistance;
+    switch (modifier)
+    {
+        case InteractionModifiers::PotShift:
+            ic.vdw.dispersionShift.cpot = -std::pow(c_vdwCutoff, -6);
+            ic.vdw.repulsionShift.cpot  = -std::pow(c_vdwCutoff, -12);
+            break;
+        case InteractionModifiers::ForceSwitch:
+            // any constants give a potential that is the integral of the force
+            ic.vdw.dispersionShift = { -30, 60, -70 };
+            ic.vdw.repulsionShift  = { -900, 2000, -5000 };
+            break;
+        case InteractionModifiers::PotSwitch:
+            ic.vdw.switchConstants = { real(-10 / (d * d * d)),
+                                       real(15 / (d * d * d * d)),
+                                       real(-6 / (d * d * d * d * d)) };
+            break;
+        default: break;
+    }
+    return ic;
+}
+
+TEST(EmbeddedCoulombCorrection, RemovesTheFullInteractionOfAPairThatIsNotExcluded)
+{
+    const double qq = c_one4PiEps0 * 0.4 * -0.3;
+    const double c6 = 4e-4, c12 = 2e-7;
+    const auto   notExcluded = pairInteractions({ {}, {} });
+    const auto   pair        = [&](real r, const interaction_const_t& ic)
+    {
+        const std::vector<RVec> x = { { 1, 1, 1 }, { 1 + r, 1, 1 } };
+        const std::vector<real> q = { 0.4, -0.3 };
+        return computeEmbeddedCoulombCorrection(x, q, cubicPbc(), ic, {}, 1, {}, 1, &notExcluded);
+    };
+    const auto lj = [&](double r)
+    {
+        return c12 * (std::pow(r, -12) - std::pow(c_vdwCutoff, -12))
+               - c6 * (std::pow(r, -6) - std::pow(c_vdwCutoff, -6));
+    };
+
+    // Ewald: the real-space pair and the reciprocal pair within the cut-off, the latter beyond
+    const auto   pme   = withLennardJones(true, InteractionModifiers::PotShift);
+    const double beta  = pme.coulomb.ewaldCoeff;
+    const double shift = pme.coulomb.ewaldShift;
+    EXPECT_NEAR(pair(0.5, pme).energy, -qq * (1 / 0.5 - shift), 1e-4);
+    EXPECT_NEAR(pair(0.5, pme).ljEnergy, -lj(0.5), 1e-6);
+    // between rvdw and rcoulomb
+    EXPECT_NEAR(pair(0.75, pme).energy, -qq * (1 / 0.75 - shift), 1e-4);
+    EXPECT_EQ(pair(0.75, pme).ljEnergy, 0);
+    EXPECT_NEAR(pair(1.2, pme).energy, -qq * std::erf(beta * 1.2) / 1.2, 1e-4);
+    EXPECT_EQ(pair(1.2, pme).ljEnergy, 0);
+
+    // Reaction-field: the whole pair within the cut-off, nothing beyond
+    const auto   rf  = withLennardJones(false, InteractionModifiers::PotShift);
+    const double krf = rf.coulomb.reactionFieldCoefficient;
+    const double crf = rf.coulomb.reactionFieldShift;
+    EXPECT_NEAR(pair(0.5, rf).energy, -qq * (1 / 0.5 + krf * 0.25 - crf), 1e-4);
+    EXPECT_NEAR(pair(0.5, rf).ljEnergy, -lj(0.5), 1e-6);
+    EXPECT_EQ(pair(1.2, rf).energy, 0);
+
+    // a pair the topology excludes is corrected as without the pair interactions
+    const auto excluded = pairInteractions({ { 1 }, {} });
+    for (const real r : { 0.5, 1.2 })
+    {
+        const std::vector<RVec> x = { { 1, 1, 1 }, { 1 + r, 1, 1 } };
+        const std::vector<real> q = { 0.4, -0.3 };
+        const auto              result =
+                computeEmbeddedCoulombCorrection(x, q, cubicPbc(), pme, {}, 1, {}, 1, &excluded);
+        EXPECT_EQ(result.energy, pairEnergy(r, pme)) << "r = " << r;
+        EXPECT_EQ(result.ljEnergy, 0);
+    }
+}
+
+TEST(EmbeddedCoulombCorrection, APairMissingFromThePairListCostsOnlyItsRealSpacePartAtTheCutoff)
+{
+    // A pair that enters the cut-off between two pair searches is not in the pair list, so
+    // the kernels compute nothing for it while the correction is applied. What is left of
+    // the classical pair is then the error of that step: the reciprocal pair plus the
+    // correction. For a pair that is not excluded this is the real-space interaction at the
+    // cut-off, which the Verlet buffer is sized for; for an excluded pair it would be the
+    // whole reciprocal pair, which is why the embedded atoms are not excluded from each other.
+    const double            qq          = c_one4PiEps0 * 0.4 * -0.3;
+    const auto              pme         = withLennardJones(true, InteractionModifiers::PotShift);
+    const double            r           = c_cutoff - 1e-3;
+    const double            reciprocal  = qq * std::erf(pme.coulomb.ewaldCoeff * r) / r;
+    const auto              notExcluded = pairInteractions({ {}, {} });
+    const std::vector<RVec> x           = { { 1, 1, 1 }, { real(1 + r), 1, 1 } };
+    const std::vector<real> q           = { 0.4, -0.3 };
+    const auto              result =
+            computeEmbeddedCoulombCorrection(x, q, cubicPbc(), pme, {}, 1, {}, 1, &notExcluded);
+    EXPECT_NEAR(reciprocal + result.energy, 0, 1e-3);
+    EXPECT_GT(std::abs(reciprocal + pairEnergy(r, pme)), 10);
+}
+
+TEST(EmbeddedCoulombCorrection, ForcesOfPairsThatAreNotExcludedMatchFiniteDifferences)
+{
+    // Four atoms, 0-1 excluded; pairs within rvdw, between rvdw and rcoulomb, in the switching
+    // range and, across the periodic boundary, beyond the cut-off.
+    const std::vector<RVec> x0 = { { 0.2, 1.0, 1.1 }, { 0.55, 1.2, 1.0 }, { 2.7, 1.3, 0.9 }, { 0.5, 1.55, 1.3 } };
+    const std::vector<real> q      = { 0.4, -0.3, 0.25, -0.2 };
+    const auto              pairs  = pairInteractions({ { 1 }, {}, {}, {} });
+    const t_pbc             pbc    = cubicPbc();
+    const auto              energy = [&](const std::vector<RVec>& x, const interaction_const_t& ic)
+    {
+        const auto result = computeEmbeddedCoulombCorrection(x, q, pbc, ic, {}, 1, {}, 1, &pairs);
+        return result.energy + result.ljEnergy;
+    };
+    for (const bool pme : { true, false })
+    {
+        for (const auto modifier : { InteractionModifiers::None,
+                                     InteractionModifiers::PotShift,
+                                     InteractionModifiers::ForceSwitch,
+                                     InteractionModifiers::PotSwitch })
+        {
+            SCOPED_TRACE(enumValueToString(modifier));
+            const auto ic = withLennardJones(pme, modifier);
+            const auto result = computeEmbeddedCoulombCorrection(x0, q, pbc, ic, {}, 1, {}, 1, &pairs);
+            EXPECT_NE(result.ljEnergy, 0);
+            const double h = 1e-3;
+            for (size_t i = 0; i < x0.size(); i++)
+            {
+                for (int d = 0; d < DIM; d++)
+                {
+                    auto plus = x0, minus = x0;
+                    plus[i][d] += h;
+                    minus[i][d] -= h;
+                    const double fd = -(energy(plus, ic) - energy(minus, ic)) / (2 * h);
+                    EXPECT_NEAR(result.forces[i][d], fd, 0.05 + 1e-3 * std::abs(fd))
+                            << "atom " << i << " dim " << d;
+                }
+            }
+        }
+    }
+}
+
 TEST(EmbeddedCoulombCorrection, SplitsEnergyOverEnergyGroups)
 {
     const std::vector<RVec> x      = { { 0.2, 1, 1 }, { 1.2, 1, 1 }, { 2.2, 1, 1 } };

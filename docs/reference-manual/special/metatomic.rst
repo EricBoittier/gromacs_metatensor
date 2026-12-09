@@ -21,22 +21,36 @@ With :mdp:`metatomic-oniom`, the energy of the system is
 
 where the embedded system is the input group, :math:`E_\mathrm{ML}` is the
 energy of the model and :math:`E_\mathrm{MM}` that of the force field.
-:ref:`gmx grompp` subtracts :math:`E_\mathrm{MM}(\mathrm{embedded})` from the
-topology: it removes the bonds, angles and dihedrals whose atoms are all in the
-group, and excludes the non-bonded pairs of the group. Bonded terms with an atom
+:ref:`gmx grompp` removes the bonded part of
+:math:`E_\mathrm{MM}(\mathrm{embedded})` from the topology: the bonds, angles
+and dihedrals whose atoms are all in the group. Bonded terms with an atom
 outside the group stay in :math:`E_\mathrm{MM}(\mathrm{full})`, and so do the
 non-bonded interactions between the group and the other atoms.
 
-The non-bonded kernels treat excluded pairs within :mdp:`rcoulomb` only. The
-rest of the Coulomb interaction between the embedded atoms is removed
-separately, at any distance: with Ewald and PME electrostatics, the
-reciprocal-space interaction :math:`q_i q_j\,\mathrm{erf}(\beta r)/r` of pairs
-beyond :mdp:`rcoulomb`; with reaction-field and plain cut-off electrostatics,
-the term :math:`q_i q_j (k_\mathrm{rf} r^2 - c_\mathrm{rf})` that the kernels
-leave on excluded pairs within it. The classical Coulomb energy of the group is
-then zero at all distances, apart from the constant reaction-field self term,
-and the group may be wider than :mdp:`rcoulomb`. The correction is reported in
-the Coulomb (SR) energy term.
+The non-bonded part is removed at run time. The atoms of the group keep the
+exclusions of their force field, and every other pair of the group stays an
+ordinary pair for the non-bonded kernels. :ref:`gmx mdrun` subtracts what the
+kernels and the reciprocal sum compute for such a pair, with the same
+functional forms: the Lennard-Jones interaction within :mdp:`rvdw`, and with
+Ewald and PME electrostatics the interaction
+:math:`q_i q_j (1/r - c_\mathrm{shift})` within :mdp:`rcoulomb` and the
+reciprocal-space interaction :math:`q_i q_j\,\mathrm{erf}(\beta r)/r` beyond
+it; with reaction-field and plain cut-off electrostatics
+:math:`q_i q_j (1/r + k_\mathrm{rf} r^2 - c_\mathrm{rf})` within
+:mdp:`rcoulomb`. The classical non-bonded energy of the group is then zero at
+all distances, apart from the constant reaction-field self term, and the group
+may be wider than the cut-offs. The correction is reported in the Coulomb (SR)
+and LJ (SR) energy terms.
+
+The pairs of the group are not excluded from each other, because the kernels
+treat an excluded pair only while it is in the pair list. A pair of the group
+that comes within :mdp:`rcoulomb` between two pair searches is missing from
+the list; excluded, it would keep its reciprocal-space interaction, tens of
+kJ/mol, until the next search. As an ordinary pair it only misses the
+real-space interaction at the cut-off, the error that
+:mdp:`verlet-buffer-tolerance` bounds for every pair. Lennard-Jones
+interactions must use a cut-off, with or without a potential shift, force
+switch or potential switch.
 
 Link atoms
 ^^^^^^^^^^

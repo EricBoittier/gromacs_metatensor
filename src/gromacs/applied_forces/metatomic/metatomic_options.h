@@ -49,6 +49,7 @@
 #include <string>
 #include <vector>
 
+#include "gromacs/applied_forces/metatomic/embedded_coulomb_correction.h"
 #include "gromacs/mdtypes/imdpoptionprovider.h"
 #include "gromacs/topology/atoms.h"
 #include "gromacs/topology/embedded_system_preprocessing.h"
@@ -144,6 +145,8 @@ struct MetatomicParameters
     std::vector<int> energyGroups_;
     //! Number of energy groups
     int numEnergyGroups_ = 1;
+    //! With ONIOM, the exclusions and Lennard-Jones parameters of the embedded atoms
+    EmbeddedPairInteractions embeddedPairs_;
     //! The bonds between embedded and MM atoms that link atoms cap, in global atom indices
     std::vector<LinkFrontierAtom> linkFrontier_;
     //! Site of each atom of mtaIndices_, empty for a single site; MM atoms of link atoms are in the site of their embedded atom
@@ -162,8 +165,6 @@ struct MetatomicParameters
     int numEmbeddedAtoms() const;
 };
 
-struct ExclusionDistanceExemptions;
-
 class MetatomicOptions final : public IMdpOptionProvider
 {
 public:
@@ -175,8 +176,6 @@ public:
     bool isActive() const;
     void setInputGroupIndices(const IndexGroupsAndNames&);
     void modifyTopology(gmx_mtop_t*);
-    //! With ONIOM, lists the embedded atoms of each site, whose exclusions the embedded Coulomb correction completes at any distance
-    void addExclusionDistanceExemptions(ExclusionDistanceExemptions* exemptions) const;
     void writeParamsToKvt(KeyValueTreeObjectBuilder);
     void readParamsFromKvt(const KeyValueTreeObject&);
     void setLogger(const MDLogger&);

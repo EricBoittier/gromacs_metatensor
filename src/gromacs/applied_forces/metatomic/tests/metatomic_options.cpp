@@ -424,12 +424,9 @@ TEST_F(MetatomicOptionsTest, LinkAtomsCapTheCutBondsAndKeepThem)
     EXPECT_EQ(params.linkFrontier_[0].getMMIndex(), 6);
     EXPECT_EQ(params.linkFrontier_[1].getEmbeddedIndex(), 8);
     EXPECT_EQ(params.linkFrontier_[1].getMMIndex(), 14);
-    // the topology keeps the cut bonds, and the non-bonded pairs of N and C with the input group
+    // the topology keeps the cut bonds, and no exclusions are added
     EXPECT_EQ(boundaryBonds(), 2);
-    std::vector<int> excluded(mtop->intermolecularExclusionGroup.begin(),
-                              mtop->intermolecularExclusionGroup.end());
-    std::sort(excluded.begin(), excluded.end());
-    EXPECT_EQ(excluded, ml);
+    EXPECT_TRUE(mtop->intermolecularExclusionGroup.empty());
 
     // the tpr file keeps the capped bonds
     KeyValueTreeBuilder builder;
@@ -691,23 +688,21 @@ static std::vector<int> exclusionsOf(const gmx_mtop_t& mtop, int atom)
     return { excluded.begin(), excluded.end() };
 }
 
-TEST_F(MetatomicOptionsTest, SitesExcludeThePairsWithinThemAndKeepThoseBetweenThem)
+TEST_F(MetatomicOptionsTest, OniomKeepsTheExclusionsOfTheForceField)
 {
     // Site A is the ACE methyl and HA, four bonds from its carbon; site B the NME methyl, four
-    // bonds from HA and six from the ACE methyl (nrexcl = 3). Pairs further apart than three
-    // bonds are only excluded by the embedding.
+    // bonds from HA and six from the ACE methyl (nrexcl = 3). With ONIOM no pair is excluded
+    // on top of the force field: the kernels treat an excluded pair only while it is in the
+    // pair list, so the embedded correction removes the pairs further apart instead.
     const std::vector<int> siteA = { 0, 1, 2, 3, 9 }, siteB = { 18, 19, 20, 21 };
     std::vector<int>       ml = siteA;
     ml.insert(ml.end(), siteB.begin(), siteB.end());
     std::sort(ml.begin(), ml.end());
-    const auto excludes = [](const gmx_mtop_t& mtop, int a, int b)
-    {
-        const auto list = exclusionsOf(mtop, a);
-        return std::find(list.begin(), list.end(), b) != list.end();
-    };
     const auto withoutEmbedding = makeMtopFromFile("alanine_vacuo");
-    ASSERT_FALSE(excludes(*withoutEmbedding, 0, 9));
-    ASSERT_FALSE(excludes(*withoutEmbedding, 9, 18));
+    // atom 0 excludes its bonded neighbours, and not HA of site A
+    const auto excludedFromFirst = exclusionsOf(*withoutEmbedding, 0);
+    ASSERT_FALSE(excludedFromFirst.empty());
+    ASSERT_EQ(std::count(excludedFromFirst.begin(), excludedFromFirst.end(), 9), 0);
 
     for (const bool sites : { false, true })
     {
@@ -718,43 +713,16 @@ TEST_F(MetatomicOptionsTest, SitesExcludeThePairsWithinThemAndKeepThoseBetweenTh
         {
             values.emplace("site-groups", "A B");
         }
-        auto options = siteOptions({ { "ML", ml }, { "A", siteA }, { "B", siteB } }, values);
-        StringOutputStream log;
-        LoggerBuilder      loggerBuilder;
-        loggerBuilder.addTargetStream(MDLogger::LogLevel::Info, &log);
-        const LoggerOwner logger = loggerBuilder.build();
-        options.setLogger(logger.logger());
+        auto     options = siteOptions({ { "ML", ml }, { "A", siteA }, { "B", siteB } }, values);
+        MDLogger logger;
+        options.setLogger(logger);
         WarningHandler wi(true, 0);
         options.setWarningHandler(&wi);
         ASSERT_NO_THROW(options.modifyTopology(mtop.get()));
-        const std::string sitesLine =
-                "Excluded the 16 atom pairs within 2 sites; pairs between sites keep their "
-                "classical interactions\n";
-        EXPECT_EQ(log.toString().find(sitesLine) != std::string::npos, sites) << log.toString();
-
-        // one site: all embedded pairs, through the single intermolecular exclusion group;
-        // several sites: the pairs within each site, through the exclusions of the molecule
-        std::vector<int> group(mtop->intermolecularExclusionGroup.begin(),
-                               mtop->intermolecularExclusionGroup.end());
-        std::sort(group.begin(), group.end());
-        EXPECT_EQ(group, sites ? std::vector<int>{} : ml);
-        for (const auto& site : { siteA, siteB })
+        EXPECT_TRUE(mtop->intermolecularExclusionGroup.empty());
+        for (const int a : ml)
         {
-            for (const int a : site)
-            {
-                for (const int b : site)
-                {
-                    EXPECT_EQ(excludes(*mtop, a, b), sites || excludes(*withoutEmbedding, a, b))
-                            << a + 1 << " " << b + 1;
-                }
-            }
-        }
-        for (const int a : siteA)
-        {
-            for (const int b : siteB)
-            {
-                EXPECT_FALSE(excludes(*mtop, a, b)) << a + 1 << " " << b + 1;
-            }
+            EXPECT_EQ(exclusionsOf(*mtop, a), exclusionsOf(*withoutEmbedding, a)) << a + 1;
         }
     }
 }
@@ -764,11 +732,12 @@ TEST_F(MetatomicOptionsTest, RejectsASiteSpanningTwoMolecules)
     auto mtop    = makeMtopFromFile("spc2");
     auto options = siteOptions(
             { { "ML", { 0, 1, 2, 3, 4, 5 } }, { "SITE1", { 0, 1, 2, 3 } }, { "SITE2", { 4, 5 } } },
-            { { "oniom", "true" }, { "site-groups", "SITE1 SITE2" } });
+            { { "site-groups", "SITE1 SITE2" } });
     MDLogger logger;
     options.setLogger(logger);
     WarningHandler wi(true, 0);
     options.setWarningHandler(&wi);
+    // without ONIOM the pairs within a site are excluded through the exclusions of its molecule
     EXPECT_TRUE(throwsWithMessage<InconsistentInputError>(
             [&] { options.modifyTopology(mtop.get()); },
             "Site 1 spans more than one molecule; with several metatomic-site-groups each site "
@@ -806,11 +775,6 @@ TEST_F(MetatomicOptionsTest, LinkAtomsJoinTheSiteOfTheirEmbeddedAtom)
     options.modifyTopology(mtop.get());
     EXPECT_EQ(options.params_.mtaIndices_, (std::vector<Index>{ 0, 1, 2, 3, 18, 19, 20, 21, 4, 16 }));
     EXPECT_EQ(options.params_.mtaSites_, (std::vector<int>{ 0, 0, 0, 0, 1, 1, 1, 1, 0, 1 }));
-
-    // the input group of each site is exempt from the exclusion distance check
-    ExclusionDistanceExemptions exemptions;
-    options.addExclusionDistanceExemptions(&exemptions);
-    EXPECT_EQ(exemptions.groups, (std::vector<std::vector<int>>{ { 0, 1, 2, 3 }, { 18, 19, 20, 21 } }));
 }
 
 TEST_F(MetatomicOptionsTest, RejectsAnMMAtomCappingTwoSites)
@@ -832,8 +796,8 @@ TEST_F(MetatomicOptionsTest, RejectsAnMMAtomCappingTwoSites)
 TEST_F(MetatomicOptionsTest, GromppAcceptsSitesWiderThanTheCutoffWithOniom)
 {
     // Site A, the ACE methyl and HA, is 0.48 nm across, beyond rcoulomb = 0.4 nm; the
-    // bonded exclusions of alanine_vacuo reach 0.38 nm. The embedded Coulomb correction
-    // completes the exclusions within a site at any distance, so grompp accepts them.
+    // bonded exclusions of alanine_vacuo reach 0.38 nm. With ONIOM the site adds no
+    // exclusions, so the exclusion distance check of grompp passes.
     const std::string mdp =
             "integrator = steep\n"
             "nsteps = 0\n"

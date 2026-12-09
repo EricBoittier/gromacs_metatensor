@@ -255,10 +255,25 @@ std::vector<LinkFrontierAtom> preprocessTopology(gmx_mtop_t*           mtop,
     // 1) Split QM-containing molecules from other molecules in blocks
     std::vector<bool> isMTABlock = splitEmbeddedBlocks(mtop, mtaIndicesSet);
 
-    // 2) Exclude non-bonded interactions between QM atoms, within each site with several sites
+    // 2) Exclude non-bonded interactions between QM atoms, within each site with several sites.
+    // With ONIOM the atoms keep the exclusions of their force field instead, and the embedded
+    // correction removes the classical interaction of every other pair. The kernels treat an
+    // excluded pair only while it is in the pair list, so excluding pairs that can enter the
+    // cut-off between two pair searches would lose their reciprocal-space correction there.
     if (numSites > 1)
     {
         checkNoBondsBetweenSites(*mtop, mtaIndices, sites);
+    }
+    if (oniom)
+    {
+        GMX_LOG(logger.info)
+                .appendText(
+                        "Embedded atoms keep the exclusions of their force field; the "
+                        "classical non-bonded interactions between them are removed at run "
+                        "time\n");
+    }
+    else if (numSites > 1)
+    {
         addSiteExclusions(mtop, mtaIndices, sites, numSites, logger);
     }
     else
@@ -289,6 +304,86 @@ std::vector<LinkFrontierAtom> preprocessTopology(gmx_mtop_t*           mtop,
     mtop->finalize();
     return linkFrontier;
 }
+/*! \brief The exclusions and Lennard-Jones parameters of the \p embedded atoms, by embedded index.
+ *
+ * The embedded Coulomb correction removes the classical interaction of the pairs that are
+ * not excluded, see embedded_coulomb_correction.h.
+ */
+EmbeddedPairInteractions embeddedPairInteractions(const gmx_mtop_t& top, ArrayRef<const Index> embedded)
+{
+    if (top.ffparams.functype.empty() || top.ffparams.functype[0] != InteractionFunction::LennardJonesShortRange)
+    {
+        GMX_THROW(NotImplementedError(
+                "metatomic-oniom supports Lennard-Jones interactions only, not Buckingham."));
+    }
+    EmbeddedPairInteractions pairs;
+    std::map<int, int>       embeddedIndex;
+    for (Index k = 0; k < embedded.ssize(); k++)
+    {
+        embeddedIndex.emplace(embedded[k], k);
+    }
+    pairs.exclusions.resize(embedded.size());
+    const auto exclude = [&](int first, int second)
+    {
+        const auto i = embeddedIndex.find(first);
+        const auto j = embeddedIndex.find(second);
+        if (i != embeddedIndex.end() && j != embeddedIndex.end() && i->second < j->second)
+        {
+            pairs.exclusions[i->second].push_back(j->second);
+        }
+    };
+    for (size_t b = 0; b < top.molblock.size(); ++b)
+    {
+        const auto& moltype = top.moltype[top.molblock[b].type];
+        for (int mol = 0; mol < top.molblock[b].nmol; ++mol)
+        {
+            const int start = top.moleculeBlockIndices[b].globalAtomStart + mol * moltype.atoms.nr;
+            if (embeddedIndex.lower_bound(start) == embeddedIndex.lower_bound(start + moltype.atoms.nr))
+            {
+                continue;
+            }
+            for (int a = 0; a < moltype.atoms.nr; a++)
+            {
+                for (const int excluded : moltype.excls[a])
+                {
+                    exclude(start + a, start + excluded);
+                }
+            }
+        }
+    }
+    for (const int first : top.intermolecularExclusionGroup)
+    {
+        for (const int second : top.intermolecularExclusionGroup)
+        {
+            exclude(first, second);
+        }
+    }
+    for (auto& excluded : pairs.exclusions)
+    {
+        std::sort(excluded.begin(), excluded.end());
+        excluded.erase(std::unique(excluded.begin(), excluded.end()), excluded.end());
+    }
+
+    const t_atoms atoms = gmx_mtop_global_atoms(top);
+    pairs.numLJTypes    = top.ffparams.atnr;
+    for (int t = 0; t < pairs.numLJTypes * pairs.numLJTypes; t++)
+    {
+        pairs.c6.push_back(top.ffparams.iparams[t].lj.c6);
+        pairs.c12.push_back(top.ffparams.iparams[t].lj.c12);
+    }
+    for (const Index i : embedded)
+    {
+        if (atoms.atom[i].type != atoms.atom[i].typeB)
+        {
+            GMX_THROW(
+                    NotImplementedError("metatomic-oniom does not support perturbed "
+                                        "Lennard-Jones types on embedded atoms."));
+        }
+        pairs.ljTypes.push_back(atoms.atom[i].type);
+    }
+    return pairs;
+}
+
 //! metatomic-uncertainty-threshold is off or a non-negative number of kJ/mol.
 void checkUncertaintyThreshold(const std::string& value)
 {
@@ -690,23 +785,6 @@ void MetatomicOptions::modifyTopology(gmx_mtop_t* top)
     }
 }
 
-void MetatomicOptions::addExclusionDistanceExemptions(ExclusionDistanceExemptions* exemptions) const
-{
-    if (!params_.active || !params_.oniom)
-    {
-        return;
-    }
-    std::vector<std::vector<int>> sites(params_.numSites());
-    for (int k = 0; k < params_.numEmbeddedAtoms(); k++)
-    {
-        sites[params_.siteOf(k)].push_back(static_cast<int>(params_.mtaIndices_[k]));
-    }
-    for (auto& site : sites)
-    {
-        exemptions->groups.push_back(std::move(site));
-    }
-}
-
 int MetatomicParameters::numEmbeddedAtoms() const
 {
     std::set<int> capped;
@@ -876,6 +954,11 @@ void MetatomicOptions::setTopology(const gmx_mtop_t& top)
     for (int i = 0; i < params_.numAtoms_; i++)
     {
         params_.energyGroups_[i] = getGroupType(top.groups, SimulationAtomGroupType::EnergyOutput, i);
+    }
+    if (params_.oniom)
+    {
+        params_.embeddedPairs_ = embeddedPairInteractions(
+                top, makeConstArrayRef(params_.mtaIndices_).subArray(0, params_.numEmbeddedAtoms()));
     }
 }
 
